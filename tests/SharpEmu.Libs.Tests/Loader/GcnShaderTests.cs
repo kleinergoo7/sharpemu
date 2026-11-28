@@ -584,7 +584,7 @@ public sealed class GcnShaderTests
     [Theory]
     [InlineData(8u)]
     [InlineData(31u)]
-    public void ConflictingTileZeroAndAlignedLinearPitchesFallBackToTheExtentStride(uint alignedTile)
+    public void DifferentTilePitchesOverOneAddressEachUseTheirOwnStride(uint alignedTile)
     {
         const uint width = 896, height = 896, alignedPitch = 1000, tileZeroPitch = 900, bytes = 2;
         // Distinct addresses keep the theory cases independent of the static cache.
@@ -605,10 +605,11 @@ public sealed class GcnShaderTests
         // Before the conflict the aligned-tile descriptor's own pitch is used.
         Assert.Equal(alignedPitch, frontend.ResolveTexture(aligned, shape, 0xC0FFEE20, 0).Request.Description.Pitch);
 
-        // A tile-0 view of the same address carries a different row stride; it must
-        // not silently replace the aligned-tile stride (or be replaced by it).
+        // A tile-0 view of the same address carries a different row stride. Each descriptor
+        // names its own tile mode, so each view must use its own registered stride rather than
+        // both falling back to one extent-derived stride and reading the wrong rows.
         var zero = frontend.NormalizeImageDescriptor(Descriptor(0, tileZeroPitch), ShaderStage.Pixel,
-            0xC0FFEE21, "test-linear-tile0-conflict");
+            0xC0FFEE21, "test-linear-tile0-distinct");
         var writer = new StringWriter();
         var previous = Console.Error;
         TextureRequestResolution alignedAfter, zeroAfter;
@@ -622,12 +623,11 @@ public sealed class GcnShaderTests
         {
             Console.SetError(previous);
         }
-        foreach (var resolved in new[] { alignedAfter, zeroAfter })
-        {
-            Assert.Equal(width, resolved.Request.Description.Pitch);
-            Assert.Equal((ulong)width * height * bytes, resolved.Request.Description.Data.Size);
-        }
-        Assert.Contains("Conflicting GCN linear pitch registrations", writer.ToString());
+        Assert.Equal(alignedPitch, alignedAfter.Request.Description.Pitch);
+        Assert.Equal((ulong)alignedPitch * height * bytes, alignedAfter.Request.Description.Data.Size);
+        Assert.Equal(tileZeroPitch, zeroAfter.Request.Description.Pitch);
+        Assert.Equal((ulong)tileZeroPitch * height * bytes, zeroAfter.Request.Description.Data.Size);
+        Assert.DoesNotContain("Conflicting GCN linear pitch registrations", writer.ToString());
         Assert.Equal(0, memory.SourceReads);
     }
 
