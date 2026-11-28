@@ -6964,6 +6964,9 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private unsafe bool ExecuteEntry(CpuContext context, ulong entryPoint, out OrbisGen2Result result)
 	{
+		// A previous entry that unwound without reaching the return-value assignment must not
+		// leave a stale raw RAX that later tolerates a genuine CPU trap.
+		LastGuestEntryReturnValue = ulong.MaxValue;
 		Console.Error.WriteLine($"[LOADER][INFO] ExecuteEntry starting at 0x{entryPoint:X16}");
 		Console.Error.WriteLine($"[LOADER][INFO] RSP=0x{context[CpuRegister.Rsp]:X16}, RDI=0x{context[CpuRegister.Rdi]:X16}");
 		SharpEmu.HLE.Host.HostLaneReservation.ApplyToGuestThread();

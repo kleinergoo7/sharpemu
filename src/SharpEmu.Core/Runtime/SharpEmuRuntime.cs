@@ -770,18 +770,19 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
 
         OrbisGen2Result? initFailure = null;
+        var failedHandles = new HashSet<int>();
 
-        void StartModule(LoadedModuleImage loadedModule, int index, string? reason)
+        bool StartModule(LoadedModuleImage loadedModule, int index, string? reason)
         {
             var initEntryPoint = loadedModule.Image.InitFunctionEntryPoint;
             if (initEntryPoint < 0x10000)
             {
-                return;
+                return true;
             }
 
             if (!KernelModuleRegistry.TryBeginModuleStart(loadedModule.Handle, out _))
             {
-                return;
+                return true;
             }
 
             var moduleName = Path.GetFileName(loadedModule.Path);
@@ -801,9 +802,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 activeRuntimeSymbols,
                 moduleName,
                 _cpuExecutionOptions);
-            KernelModuleRegistry.CompleteModuleStart(
-                loadedModule.Handle,
-                result == OrbisGen2Result.ORBIS_GEN2_OK);
             if (result != OrbisGen2Result.ORBIS_GEN2_OK)
             {
                 // The raw guest return is mapped by DirectExecutionBackend.ExecuteEntry
@@ -818,13 +816,19 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 {
                     Console.Error.WriteLine(
                         $"[RUNTIME] Module start tolerated stub result: {moduleName} -> {result}");
-                    return;
+                    KernelModuleRegistry.CompleteModuleStart(loadedModule.Handle, true);
+                    return true;
                 }
 
                 Console.Error.WriteLine(
                     $"[RUNTIME] Module start failed: {moduleName} -> {result}");
+                KernelModuleRegistry.CompleteModuleStart(loadedModule.Handle, false);
                 initFailure ??= result;
+                return false;
             }
+
+            KernelModuleRegistry.CompleteModuleStart(loadedModule.Handle, true);
+            return true;
         }
 
         // Start every imported module before any boot-starting module: a PRX
@@ -872,8 +876,20 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 continue;
             }
 
+            if (failedHandles.Count != 0 &&
+                ResolveInitializerDependencies(loadedModule, modulesByName).Any(failedHandles.Contains))
+            {
+                Console.Error.WriteLine(
+                    $"[RUNTIME] Skipping module {Path.GetFileName(loadedModule.Path)}: a dependency failed to start.");
+                failedHandles.Add(handle);
+                continue;
+            }
+
             var reason = loadedModule.StartAtBoot ? null : "imported dependency";
-            StartModule(loadedModule, indexByHandle[handle], reason);
+            if (!StartModule(loadedModule, indexByHandle[handle], reason))
+            {
+                failedHandles.Add(handle);
+            }
         }
 
         return initFailure;
