@@ -214,6 +214,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         NpUniversalDataSystemExports.ResetRuntimeState();
         NpWebApiExports.ResetRuntimeState();
         NpStateCallbackState.ResetRuntimeState();
+        NetCtlExports.ResetRuntimeState();
+        VideoOutExports.ResetRuntimeState();
         NpPartyExports.ResetRuntimeState();
         UserServiceExports.ResetRuntimeState();
         GameServiceStubs.ResetRuntimeState();
@@ -689,6 +691,11 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         {
             if (!visiting.Add(current.Handle))
             {
+                // A dependency cycle cannot be started in order; report it instead of
+                // silently dropping the edge so a boot-order failure is diagnosable.
+                Console.Error.WriteLine(
+                    $"[RUNTIME][WARN] Module dependency cycle at {Path.GetFileName(current.Path)} " +
+                    $"(handle=0x{current.Handle:X}); starting the remaining order as resolved.");
                 return;
             }
 

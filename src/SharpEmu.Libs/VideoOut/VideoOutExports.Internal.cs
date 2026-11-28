@@ -36,7 +36,7 @@ public static partial class VideoOutExports
         }
     }
 
-    internal static void ResetInternalModeForTests()
+    internal static void ResetRuntimeState()
     {
         lock (_internalModeGate)
         {
@@ -44,6 +44,8 @@ public static partial class VideoOutExports
             _configureOutputModeSelection = 0;
         }
     }
+
+    internal static void ResetInternalModeForTests() => ResetRuntimeState();
 
     [SysAbiExport(
         Nid = "pjkDsgxli6c",
