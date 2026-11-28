@@ -28,8 +28,13 @@ public static class GcnImageDescriptor
     private readonly record struct ColorLayout(uint Pitch, uint Height, uint GcnTile, GuestTileMode HostTile,
         ulong HostAddress, uint HostHeight, ColorTargetWords Words);
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
+    // Normalization drops both the GCN tile index and the descriptor pitch, so
+    // strides are registered per GCN tile mode as well as per address. Tiles 0
+    // and 8/31 can describe the same address with different row strides, while
+    // a later descriptor of the same tile mode still replaces its own pitch.
     private readonly record struct LinearLayout(uint Pitch, uint Width, uint Height, GuestPixelFormat Format);
-    private static readonly ConcurrentDictionary<ulong, LinearLayout> LinearPitches = new();
+    private static readonly ConcurrentDictionary<ulong, ConcurrentDictionary<uint, LinearLayout>> LinearPitches = new();
+    private static readonly ConcurrentDictionary<ulong, byte> ReportedLinearConflicts = new();
     private readonly record struct DepthLayout(ulong HostAddress, uint Width, uint Height, uint Layers, GuestPixelFormat Format,
         ulong GuestSize, ulong HostSize);
     private static readonly ConcurrentDictionary<ulong, DepthLayout> DepthTargets = new();
@@ -69,6 +74,7 @@ public static class GcnImageDescriptor
         ColorTargets.Clear();
         HostLayoutTargets.Reset();
         LinearPitches.Clear();
+        ReportedLinearConflicts.Clear();
         DepthTargets.Clear();
         ReportedDepthCopies.Clear();
         InvalidateNormalizations(NormalizationInvalidation.Reset);
@@ -184,23 +190,52 @@ public static class GcnImageDescriptor
     private static TextureRequestResolution WholeChain(TextureRequestResolution resolution) =>
         resolution with { Request = ImageRequestBuilders.WithWholeMipChain(resolution.Request) };
 
+    private static void ReportLinearPitchConflict(ulong address, GuestPixelFormat format, uint width, uint height)
+    {
+        if (ReportedLinearConflicts.Count >= 64 || !ReportedLinearConflicts.TryAdd(address, 0))
+            return;
+        Console.Error.WriteLine($"[GNMMODE][WARN] Conflicting GCN linear pitch registrations address=0x{address:X} " +
+            $"format={format} extent={width}x{height}; using the extent-derived stride.");
+    }
+
     internal static TextureRequestResolution ResolveTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
         ulong shaderHash, int imageIndex)
     {
         var descriptor = new TextureDescriptorWords(words);
         if (descriptor.TileMode == GuestTileMode.Linear &&
-            LinearPitches.TryGetValue(descriptor.BaseAddress, out var linear) &&
-            linear.Width == descriptor.Width + 1 && linear.Height == descriptor.Height + 1 &&
-            linear.Format == descriptor.Format && TileGeometry.TryGetElementLayout(linear.Format, out var element))
+            LinearPitches.TryGetValue(descriptor.BaseAddress, out var layouts))
         {
-            var pitched = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
-            var pitchedRequest = pitched.Request;
-            var size = (linear.Pitch + (ulong)element.TexelWidth - 1) / element.TexelWidth *
-                ((linear.Height + (ulong)element.TexelHeight - 1) / element.TexelHeight) * element.Bytes;
-            pitchedRequest.Description.Pitch = linear.Pitch;
-            pitchedRequest.Description.Data = new GuestSpan(descriptor.BaseAddress, size);
-            pitchedRequest.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = size, Pitch = linear.Pitch, Height = linear.Height };
-            return pitched with { Request = pitchedRequest };
+            LinearLayout linear = default;
+            var matches = 0;
+            var conflicting = false;
+            foreach (var candidate in layouts.Values)
+            {
+                if (candidate.Width != descriptor.Width + 1 || candidate.Height != descriptor.Height + 1 ||
+                    candidate.Format != descriptor.Format)
+                    continue;
+                if (matches == 0)
+                    linear = candidate;
+                else if (candidate.Pitch != linear.Pitch)
+                    conflicting = true;
+                matches++;
+            }
+            // The requesting descriptor no longer carries the GCN tile index or
+            // its pitch, so two different registered strides cannot be attributed
+            // to it. Keep the extent-derived stride instead of silently picking
+            // one of two conflicting registrations.
+            if (conflicting)
+                ReportLinearPitchConflict(descriptor.BaseAddress, descriptor.Format, descriptor.Width + 1, descriptor.Height + 1);
+            else if (matches != 0 && TileGeometry.TryGetElementLayout(linear.Format, out var element))
+            {
+                var pitched = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
+                var pitchedRequest = pitched.Request;
+                var size = (linear.Pitch + (ulong)element.TexelWidth - 1) / element.TexelWidth *
+                    ((linear.Height + (ulong)element.TexelHeight - 1) / element.TexelHeight) * element.Bytes;
+                pitchedRequest.Description.Pitch = linear.Pitch;
+                pitchedRequest.Description.Data = new GuestSpan(descriptor.BaseAddress, size);
+                pitchedRequest.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = size, Pitch = linear.Pitch, Height = linear.Height };
+                return pitched with { Request = pitchedRequest };
+            }
         }
         if (descriptor.TileMode != GuestTileMode.RenderTarget)
             return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
@@ -287,6 +322,11 @@ public static class GcnImageDescriptor
         // the aligned-tile pitch rules; its own pitch carries the row stride.
         else if (!colorTarget && !depthTarget && (tile is not (0 or 8 or 13 or 14 or 19 or 31) || ((microTiled || macroTiled) && detiler is null)))
             failure = $"gcn-tiling-needs-detile:index-{tile}";
+        // Tile 0 bypasses the aligned-tile pitch rules, so it must still use an
+        // element layout TileGeometry can size. The 12-byte 96-bit formats would
+        // otherwise be registered here and throw fatally when the binding resolves.
+        else if (!colorTarget && !depthTarget && tile == 0 && !TileGeometry.TryGetElementLayout((GuestPixelFormat)format, out _))
+            failure = $"gcn-tile0-linear-element-unsupported:format={format},bytes={bytes}";
         else if (tile == 19 && type != VolumeImageType)
             failure = $"gcn-tile19-unsupported-shape:type={type}";
         else if (tile == 13 && (type is not (8 or 9 or 10 or 11 or 12 or 13) || (type is 8 or 12 && heightMinusOne != 0)))
@@ -333,11 +373,13 @@ public static class GcnImageDescriptor
         if (linearRepack)
         {
             var layout = new LinearLayout(pitch, widthMinusOne + 1, heightMinusOne + 1, (GuestPixelFormat)format);
-            if (!LinearPitches.TryGetValue(addressBase, out var current) || current != layout)
+            if (!LinearPitches.TryGetValue(addressBase, out var layouts) ||
+                !layouts.TryGetValue(tile, out var current) || current != layout)
             {
                 if (!allowPreparation)
                     throw new SerialResolveRequiredException("gcn linear image layout");
-                LinearPitches[addressBase] = layout;
+                layouts ??= LinearPitches.GetOrAdd(addressBase, _ => new ConcurrentDictionary<uint, LinearLayout>());
+                layouts[tile] = layout;
                 InvalidateNormalizations(NormalizationInvalidation.Linear);
             }
         }

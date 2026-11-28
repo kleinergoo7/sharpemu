@@ -543,6 +543,94 @@ public sealed class GcnShaderTests
         Assert.Equal(0, memory.SourceReads);
     }
 
+    [Fact]
+    public void TileZeroWithNinetySixBitTexelsStillWarnsAndZeros()
+    {
+        const ulong source = 0x420000;
+        var memory = new TileImageMemory(source, 0x10000, 0x700000, 0x1000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        // DATA_FORMAT 13 / NUMBER 7 is Bits32_32_32Float: a 12-byte texel that
+        // TileGeometry can neither align nor size as a linear surface.
+        Assert.Equal(12u, GuestPixelFormats.BytesPerElement(GuestPixelFormat.Bits32_32_32Float));
+        Assert.False(TileGeometry.TryGetElementLayout(GuestPixelFormat.Bits32_32_32Float, out _));
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (13u << 20) | (7u << 26), 15u | (15u << 14),
+            (9u << 28) | 0xFAC, // type 9 2D, tile 0 (ArrayLinearGeneral)
+            15u << 13, 0, 0, 0,
+        ];
+        var original = descriptor.ToArray();
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xC0FFEE10, "test-tile0-96bit");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+        Assert.Equal(new uint[8], normalized);
+        Assert.Equal(original, descriptor);
+        Assert.Contains("gcn-tile0-linear-element-unsupported:format=74,bytes=12", writer.ToString());
+        Assert.DoesNotContain("converted-linear", writer.ToString());
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        Assert.Equal(0ul, frontend.ResolveTexture(normalized, shape, 0xC0FFEE10, 0).Request.Description.Data.Size);
+        Assert.Equal(0, memory.SourceReads);
+    }
+
+    [Theory]
+    [InlineData(8u)]
+    [InlineData(31u)]
+    public void ConflictingTileZeroAndAlignedLinearPitchesFallBackToTheExtentStride(uint alignedTile)
+    {
+        const uint width = 896, height = 896, alignedPitch = 1000, tileZeroPitch = 900, bytes = 2;
+        // Distinct addresses keep the theory cases independent of the static cache.
+        ulong source = 0x430000 + alignedTile * 0x10000UL, scratch = 0x900000 + alignedTile * 0x10000UL;
+        var memory = new TileImageMemory(source, (int)(alignedPitch * height * bytes), scratch, 0x1000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+
+        uint[] Descriptor(uint tile, uint pitch) =>
+        [
+            (uint)(source >> 8), (2u << 20), (width - 1) | ((height - 1) << 14),
+            (9u << 28) | (tile << 20) | 0xFAC,
+            (pitch - 1) << 13, 0, 0, 0,
+        ];
+
+        var aligned = frontend.NormalizeImageDescriptor(Descriptor(alignedTile, alignedPitch), ShaderStage.Pixel,
+            0xC0FFEE20, "test-linear-aligned");
+        // Before the conflict the aligned-tile descriptor's own pitch is used.
+        Assert.Equal(alignedPitch, frontend.ResolveTexture(aligned, shape, 0xC0FFEE20, 0).Request.Description.Pitch);
+
+        // A tile-0 view of the same address carries a different row stride; it must
+        // not silently replace the aligned-tile stride (or be replaced by it).
+        var zero = frontend.NormalizeImageDescriptor(Descriptor(0, tileZeroPitch), ShaderStage.Pixel,
+            0xC0FFEE21, "test-linear-tile0-conflict");
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        TextureRequestResolution alignedAfter, zeroAfter;
+        Console.SetError(writer);
+        try
+        {
+            alignedAfter = frontend.ResolveTexture(aligned, shape, 0xC0FFEE20, 0);
+            zeroAfter = frontend.ResolveTexture(zero, shape, 0xC0FFEE21, 0);
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+        foreach (var resolved in new[] { alignedAfter, zeroAfter })
+        {
+            Assert.Equal(width, resolved.Request.Description.Pitch);
+            Assert.Equal((ulong)width * height * bytes, resolved.Request.Description.Data.Size);
+        }
+        Assert.Contains("Conflicting GCN linear pitch registrations", writer.ToString());
+        Assert.Equal(0, memory.SourceReads);
+    }
+
     [Theory]
     [InlineData(0u, "ImageLoad")]
     [InlineData(1u, "ImageLoadMip")]
