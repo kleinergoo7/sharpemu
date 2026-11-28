@@ -27,6 +27,13 @@ internal static class KernelPthreadState
     [ThreadStatic]
     private static ulong _lastEnsuredGuestThreadHandle;
 
+    // A guest thread exit removes its identity so a reused handle starts fresh. Every host
+    // thread's handle cache must notice that removal, not just the thread that exited.
+    private static long _identityGeneration;
+
+    [ThreadStatic]
+    private static long _lastEnsuredGeneration;
+
     [ThreadStatic]
     private static ulong _currentThreadUniqueId;
 
@@ -40,10 +47,13 @@ internal static class KernelPthreadState
         // thread is bound causes mutex owner mismatches (unlock PERM → hang).
         if (guestThreadHandle != 0)
         {
-            if (_lastEnsuredGuestThreadHandle != guestThreadHandle)
+            var generation = Volatile.Read(ref _identityGeneration);
+            if (_lastEnsuredGuestThreadHandle != guestThreadHandle ||
+                _lastEnsuredGeneration != generation)
             {
                 EnsureGuestThreadIdentity(guestThreadHandle);
                 _lastEnsuredGuestThreadHandle = guestThreadHandle;
+                _lastEnsuredGeneration = generation;
             }
             return guestThreadHandle;
         }
@@ -108,6 +118,25 @@ internal static class KernelPthreadState
 
         identity = default;
         return false;
+    }
+
+    // A guest thread that has exited must not keep its name or unique id: the guest observes
+    // the unique id through scePthreadGetthreadid, and a handle that is later reused for a new
+    // thread must not inherit the dead thread's identity or mutex ownership.
+    internal static void ForgetThreadHandle(ulong threadHandle)
+    {
+        if (threadHandle == 0)
+        {
+            return;
+        }
+
+        Threads.TryRemove(threadHandle, out _);
+        if (_lastEnsuredGuestThreadHandle == threadHandle)
+        {
+            _lastEnsuredGuestThreadHandle = 0;
+        }
+
+        Interlocked.Increment(ref _identityGeneration);
     }
 
     private static ThreadIdentity EnsureGuestThreadIdentity(ulong guestThreadHandle)
