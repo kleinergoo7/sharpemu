@@ -73,7 +73,9 @@ internal static class MemoryDiagnostics
     {
         try
         {
-            return (s_process ??= Process.GetCurrentProcess()).WorkingSet64;
+            var process = s_process ??= Process.GetCurrentProcess();
+            process.Refresh();
+            return process.WorkingSet64;
         }
         catch (Exception)
         {
