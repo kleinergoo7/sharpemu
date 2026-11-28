@@ -11,6 +11,7 @@ public static class NetCtlExports
     private const int MaxCallbacks = 8;
     private const int NatInfoSize = 16;
     private const int NetCtlErrorNoSpace = unchecked((int)0x80412103);
+    private const int NetCtlErrorNotRegistered = unchecked((int)0x80412104);
     private const int NetCtlErrorInvalidAddress = unchecked((int)0x80412107);
     private const int NetCtlErrorNotConnected = unchecked((int)0x80412108);
     private const int NetCtlInfoDevice = 1;
@@ -152,6 +153,42 @@ public static class NetCtlExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceNetCtl")]
     public static int NetCtlRegisterCallbackV6(CpuContext ctx) => NetCtlRegisterCallback(ctx);
+
+    [SysAbiExport(
+        Nid = "Rqm2OnZMCz0",
+        ExportName = "sceNetCtlUnregisterCallback",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNetCtl")]
+    public static int NetCtlUnregisterCallback(CpuContext ctx)
+    {
+        var callbackId = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (callbackId < 0 || callbackId >= MaxCallbacks)
+        {
+            return ctx.SetReturn(NetCtlErrorInvalidAddress, typeof(long));
+        }
+
+        lock (CallbackGate)
+        {
+            // Unregister must release the registration the register export stored, so a
+            // subsequently issued id is reusable and a stale callback is not retained.
+            if (Callbacks[callbackId].Function == 0)
+            {
+                return ctx.SetReturn(NetCtlErrorNotRegistered, typeof(long));
+            }
+
+            Callbacks[callbackId] = default;
+        }
+
+        return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_OK, typeof(long));
+    }
+
+    internal static void ResetRuntimeState()
+    {
+        lock (CallbackGate)
+        {
+            Array.Clear(Callbacks);
+        }
+    }
 
     [SysAbiExport(
         Nid = "obuxdTiwkF8",
