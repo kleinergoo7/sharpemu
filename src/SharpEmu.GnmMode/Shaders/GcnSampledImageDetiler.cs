@@ -146,6 +146,7 @@ internal sealed class GcnSampledImageDetiler(
         var epoch = Volatile.Read(ref _epoch);
         var evicted = 0;
         var reclaimedBytes = 0UL;
+        var evictedAddresses = new List<ulong>();
         while (_reservedBytes + needed > maxScratchBytes && evicted < MaxReclaimsPerCall)
         {
             var oldestKey = default(ShadowKey);
@@ -167,6 +168,8 @@ internal sealed class GcnSampledImageDetiler(
             if (!ReleaseReservation(current.Address, out var size))
                 break;
             _shadows.TryRemove(oldestKey, out _);
+            if (evictedAddresses.Count < 8)
+                evictedAddresses.Add(current.Address);
             reclaimedBytes += size;
             evicted++;
         }
@@ -191,6 +194,8 @@ internal sealed class GcnSampledImageDetiler(
                 break;
             _preparedShadows.TryRemove(key, out _);
             _preparedKeys.TryRemove(oldestAddress, out _);
+            if (evictedAddresses.Count < 8)
+                evictedAddresses.Add(oldestAddress);
             reclaimedBytes += size;
             evicted++;
         }
@@ -199,7 +204,8 @@ internal sealed class GcnSampledImageDetiler(
             GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.DetileMoved);
             Console.Error.WriteLine($"[GPU][WARN] GCN detile scratch reclaimed: evicted={evicted} " +
                 $"reclaimed_bytes=0x{reclaimedBytes:X} reserved_bytes=0x{_reservedBytes:X} " +
-                $"budget=0x{maxScratchBytes:X}; evicted textures re-detile on demand.");
+                $"budget=0x{maxScratchBytes:X} evicted_addr=[{string.Join(",", evictedAddresses.ConvertAll(static address => $"0x{address:X}"))}]; " +
+                "evicted textures re-detile on demand.");
         }
         return _reservedBytes + needed <= maxScratchBytes;
     }
