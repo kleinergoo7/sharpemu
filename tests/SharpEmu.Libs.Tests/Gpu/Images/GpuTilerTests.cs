@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.GnmMode.Shaders;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -51,6 +52,12 @@ internal static class TilerCases
     // Null when the kind and size cannot form the requested shape.
     public static TilerCase? Create(TileBlockKind kind, uint bytes, Shape shape, uint seed)
     {
+        // Thin2DThin's macro bank/pipe equation has its own CPU twin test.
+        if (kind == TileBlockKind.GcnThin2DThin)
+        {
+            return null;
+        }
+
         if (!TileGeometry.TryGetBlockLayout(kind, bytes, out var block))
         {
             return null;
@@ -246,6 +253,52 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
         }
 
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+        harness.AssertNoValidationMessages();
+    }
+
+    // Thin2DThin places each element through the production CPU macro equation;
+    // the GPU tiler must land every element on the same tiled byte.
+    [Theory]
+    [InlineData(1u, 0u)]
+    [InlineData(4u, 0u)]
+    [InlineData(16u, 0u)]
+    [InlineData(4u, 1u)]
+    public void MacroDetile_MatchesTheThin2DThinAddress(uint bytes, uint layer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        const uint width = 512;
+        const uint height = 256;
+        var slice = (ulong)width * height * bytes;
+        var transfer = new TileTransfer
+        {
+            Kind = TileBlockKind.GcnThin2DThin,
+            BytesPerElement = bytes,
+            Width = width,
+            Height = height,
+            Depth = 1,
+            Pitch = width,
+            TiledWidth = width,
+            TiledHeight = height,
+            TiledOffset = 0,
+            TiledSize = slice,
+            LinearOffset = 0,
+            LinearSize = slice,
+            SurfaceZ = layer,
+        };
+        var linear = ImageTestHarness.Pattern((int)slice, 7 + bytes + layer);
+        var tiled = new byte[slice * (layer + 1)];
+        for (uint y = 0; y < height; y++)
+        for (uint x = 0; x < width; x++)
+        {
+            var from = GcnSampledImageDetiler.MacroTiledOffset(transfer, x, y, layer, bytes);
+            Array.Copy(linear, (int)((ulong)y * width * bytes + x * bytes), tiled, (int)from, (int)bytes);
+        }
+
+        var tiledBuffer = harness.Upload(tiled);
+        var detiled = harness.Run(() => harness.Tiler.Detile(tiledBuffer.Handle, 0, (ulong)tiled.Length, slice, [transfer]));
+        var actual = harness.ReadBack(detiled.Buffer, detiled.Offset, slice);
+        Assert.True(actual.AsSpan().SequenceEqual(linear), $"macro detile differs: bytes={bytes} layer={layer}");
         harness.AssertNoValidationMessages();
     }
 
