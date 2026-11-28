@@ -178,7 +178,7 @@ internal static unsafe partial class VulkanVideoPresenter
         return report;
     }
 
-    private static string TakeRoundTrips()
+    internal static string TakeRoundTrips()
     {
         var parts = new List<string>();
         foreach (var (caller, totals) in _roundTrips)
