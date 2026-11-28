@@ -16,6 +16,7 @@ using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -6291,6 +6292,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			_activeGuestThreadState = previousGuestThreadState;
 			Volatile.Write(ref thread.HostThreadId, 0);
 			GuestThreadExecution.RestoreGuestThread(previousGuestThreadHandle);
+			if (thread.State is GuestThreadRunState.Exited or GuestThreadRunState.Faulted)
+			{
+				// The pthread_t identity must not outlive the guest thread that owned it.
+				KernelPthreadState.ForgetThreadHandle(thread.ThreadHandle);
+			}
 			LastError = previousLastError;
 			// Finish slice accounting before another executor can start this thread.
 			ProfileGuestThreadRunStopped(thread);
