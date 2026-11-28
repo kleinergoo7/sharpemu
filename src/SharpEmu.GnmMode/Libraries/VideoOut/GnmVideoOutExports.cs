@@ -202,6 +202,21 @@ public static class GnmVideoOutExports
         return normalized != 0;
     }
 
+    // Tracked shadows are emulator-owned: they live above the guest-visible direct budget so
+    // their fragmentation can never starve a guest allocation, and releases must use the
+    // physical offset (the mapped address is not a valid direct-memory offset).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, (ulong Offset, ulong Length)> TrackedShadowOffsets = new();
+
+    internal static bool TryReleaseTrackedShadow(CpuContext context, ulong address, ulong size)
+    {
+        if (!TrackedShadowOffsets.TryRemove(address, out var tracked))
+            return false;
+        var proxy = new CpuContext(context.Memory, context.TargetGeneration);
+        proxy[CpuRegister.Rdi] = tracked.Offset;
+        proxy[CpuRegister.Rsi] = tracked.Length;
+        return KernelMemoryCompatExports.KernelReleaseDirectMemory(proxy) == 0;
+    }
+
     internal static bool TryAllocateTrackedShadow(CpuContext context, ulong size, out ulong address)
     {
         // The renderer binds the shadow as a GPU target. It needs tracked,
@@ -209,12 +224,25 @@ public static class GnmVideoOutExports
         var length = (size + 0x3FFFUL) & ~0x3FFFUL;
         var pointer = new SyntheticPointerMemory(context.Memory);
         var proxy = new CpuContext(pointer, context.TargetGeneration);
-        proxy[CpuRegister.Rdi] = length;
-        proxy[CpuRegister.Rsi] = 0x10000;
-        proxy[CpuRegister.Rdx] = 0;
-        proxy[CpuRegister.Rcx] = SyntheticPointerAddress;
+        // Prefer the region above the reported guest budget.
+        proxy[CpuRegister.Rdi] = GuestMemoryLayout.GuestDirectBytes;
+        proxy[CpuRegister.Rsi] = GuestMemoryLayout.DirectBytes;
+        proxy[CpuRegister.Rdx] = length;
+        proxy[CpuRegister.Rcx] = 0x10000;
+        proxy[CpuRegister.R8] = 0;
+        proxy[CpuRegister.R9] = SyntheticPointerAddress;
         address = 0;
-        var allocated = KernelMemoryCompatExports.KernelAllocateMainDirectMemory(proxy);
+        var allocated = KernelMemoryCompatExports.KernelAllocateDirectMemory(proxy);
+        if (allocated != 0)
+        {
+            // Fall back to the main allocator when the reserved region is full.
+            pointer.Value = 0;
+            proxy[CpuRegister.Rdi] = length;
+            proxy[CpuRegister.Rsi] = 0x10000;
+            proxy[CpuRegister.Rdx] = 0;
+            proxy[CpuRegister.Rcx] = SyntheticPointerAddress;
+            allocated = KernelMemoryCompatExports.KernelAllocateMainDirectMemory(proxy);
+        }
         if (allocated != 0)
         {
             Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct allocation failed: result=0x{allocated:X8} size=0x{length:X}.");
@@ -233,6 +261,7 @@ public static class GnmVideoOutExports
         if (mapped == 0 && pointer.Value != 0)
         {
             address = pointer.Value;
+            TrackedShadowOffsets[address] = (offset, length);
             return true;
         }
 
