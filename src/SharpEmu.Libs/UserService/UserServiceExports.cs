@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Np;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
@@ -12,7 +13,21 @@ namespace SharpEmu.Libs.UserService;
 
 public static class UserServiceExports
 {
-    internal static void ResetRuntimeState() => LoginObservers.Clear();
+    static UserServiceExports()
+    {
+        // A guest thread that exits must not leave its consumed-login marker behind:
+        // a reused handle would otherwise receive no login event at all.
+        KernelPthreadState.RegisterThreadHandleCleanup(
+            static handle => LoginObservers.TryRemove(handle, out _));
+    }
+
+    internal static void ResetRuntimeState()
+    {
+        LoginObservers.Clear();
+        // A relaunch in the same process must deliver the boot login again; otherwise the
+        // SignedOut transition is consumed once per process instead of once per launch.
+        Interlocked.Exchange(ref _loginEventDelivered, 0);
+    }
 
     private const int OrbisUserServiceErrorInvalidArgument = unchecked((int)0x80960005);
     private const int OrbisUserServiceErrorNoEvent = unchecked((int)0x80960007);
@@ -116,6 +131,14 @@ public static class UserServiceExports
         }
 
         var observer = GuestThreadExecution.CurrentGuestThreadHandle;
+        if (observer == 0)
+        {
+            // A host thread polling outside guest execution has no guest handle. Giving it
+            // its own synthetic handle keeps every poller from sharing the key 0, where only
+            // the first one would ever receive the login event.
+            observer = KernelPthreadState.GetCurrentThreadHandle();
+        }
+
         // Atomic exactly-once per polling thread: TryAdd fails only when this
         // thread already consumed its copy.
         if (!LoginObservers.TryAdd(observer, 0))
