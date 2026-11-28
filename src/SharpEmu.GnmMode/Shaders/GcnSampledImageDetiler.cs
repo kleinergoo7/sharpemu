@@ -403,6 +403,7 @@ internal sealed class GcnSampledImageDetiler(
 
         var detileStart = GnmImageProfile.Start();
         var linear = new byte[(int)destBytes];
+        var sourceMemory = sourceOwner.Memory[..(int)sourceBytes];
         var tileElements = key.Thick ? 256u : 64u;
         uint macroBankHeight = 0, macroBanks = 0, macroAspect = 0;
         if (key.Macro)
@@ -417,40 +418,75 @@ internal sealed class GcnSampledImageDetiler(
             var transfer = geometry.Transfers[index];
             var layer = (uint)(index % key.Layers);
             var macroLevel = (geometry.MacroLevelMask & (1u << (index / (int)key.Layers))) != 0;
-            // BC addressing counts 4x4 blocks, not individual texels. Thin microtiles
-            // contain 8x8 elements in Morton order, independently of element size.
-            for (var y = 0u; y < transfer.Height; y++)
-            for (var x = 0u; x < transfer.Width; x++)
-            {
-                var morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
-                    ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
-                if (key.Thick)
-                {
-                    var z = transfer.SurfaceZ;
-                    var low = elementBytes switch
-                    {
-                        1 or 2 => (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((z & 1) << 4),
-                        4 => (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((z & 1) << 3) | ((y & 2) << 3),
-                        _ => (x & 1) | ((y & 1) << 1) | ((z & 1) << 2) | ((x & 2) << 2) | ((y & 2) << 3),
-                    };
-                    morton = low | ((z & 2) << 4) | ((x & 4) << 4) | ((y & 4) << 5);
-                }
-                ulong from;
-                if (macroLevel)
-                    from = transfer.TiledOffset + Thin2DThinAddress(transfer, x, y, layer, elementBytes,
-                        macroBankHeight, macroBanks, macroAspect);
-                else
-                {
-                    var tile = (ulong)(y >> 3) * (transfer.TiledWidth >> 3) + (x >> 3);
-                    from = transfer.TiledOffset + (tile * tileElements + morton) * elementBytes;
-                }
-                var to = (int)(transfer.LinearOffset + ((ulong)y * transfer.Pitch + x) * elementBytes);
-                source.Slice((int)from, (int)elementBytes).CopyTo(linear.AsSpan(to, (int)elementBytes));
-            }
+            DetileTransfer(key, sourceMemory, linear, transfer, layer, macroLevel, elementBytes,
+                macroBankHeight, macroBanks, macroAspect, tileElements);
         }
         GnmImageProfile.CpuDetiled(detileStart);
 
         return StoreShadow(key, sample, content, epoch, destBytes, linear, out destination, out failure, preparedAddress);
+    }
+
+    // Rows of one transfer write disjoint linear spans, so a large level can
+    // spread its band copies across cores while the command thread waits.
+    private const ulong ParallelDetileBytes = 1UL << 20;
+    private const int ParallelDetileBands = 8;
+
+    private static void DetileTransfer(ShadowKey key, Memory<byte> source, byte[] linear, in TileTransfer transfer,
+        uint layer, bool macroLevel, uint elementBytes, uint macroBankHeight, uint macroBanks, uint macroAspect, uint tileElements)
+    {
+        var rowBytes = (ulong)transfer.Width * elementBytes;
+        if (transfer.Height > 1 && rowBytes * transfer.Height >= ParallelDetileBytes)
+        {
+            var rows = (int)transfer.Height;
+            var bands = Math.Min(Math.Min(ParallelDetileBands, Environment.ProcessorCount), rows);
+            var local = transfer;
+            Parallel.For(0, bands, band =>
+            {
+                var start = (uint)((ulong)rows * (uint)band / (uint)bands);
+                var end = (uint)((ulong)rows * (uint)(band + 1) / (uint)bands);
+                DetileRows(key, source.Span, linear, local, layer, macroLevel, elementBytes,
+                    macroBankHeight, macroBanks, macroAspect, tileElements, start, end);
+            });
+            return;
+        }
+        DetileRows(key, source.Span, linear, transfer, layer, macroLevel, elementBytes,
+            macroBankHeight, macroBanks, macroAspect, tileElements, 0, transfer.Height);
+    }
+
+    private static void DetileRows(ShadowKey key, ReadOnlySpan<byte> source, byte[] linear, in TileTransfer transfer,
+        uint layer, bool macroLevel, uint elementBytes, uint macroBankHeight, uint macroBanks, uint macroAspect,
+        uint tileElements, uint yStart, uint yEnd)
+    {
+        // BC addressing counts 4x4 blocks, not individual texels. Thin microtiles
+        // contain 8x8 elements in Morton order, independently of element size.
+        for (var y = yStart; y < yEnd; y++)
+        for (var x = 0u; x < transfer.Width; x++)
+        {
+            var morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+                ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+            if (key.Thick)
+            {
+                var z = transfer.SurfaceZ;
+                var low = elementBytes switch
+                {
+                    1 or 2 => (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((z & 1) << 4),
+                    4 => (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((z & 1) << 3) | ((y & 2) << 3),
+                    _ => (x & 1) | ((y & 1) << 1) | ((z & 1) << 2) | ((x & 2) << 2) | ((y & 2) << 3),
+                };
+                morton = low | ((z & 2) << 4) | ((x & 4) << 4) | ((y & 4) << 5);
+            }
+            ulong from;
+            if (macroLevel)
+                from = transfer.TiledOffset + Thin2DThinAddress(transfer, x, y, layer, elementBytes,
+                    macroBankHeight, macroBanks, macroAspect);
+            else
+            {
+                var tile = (ulong)(y >> 3) * (transfer.TiledWidth >> 3) + (x >> 3);
+                from = transfer.TiledOffset + (tile * tileElements + morton) * elementBytes;
+            }
+            var to = (int)(transfer.LinearOffset + ((ulong)y * transfer.Pitch + x) * elementBytes);
+            source.Slice((int)from, (int)elementBytes).CopyTo(linear.AsSpan(to, (int)elementBytes));
+        }
     }
 
     private readonly record struct GeometryKey(uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels, bool Pow2,
