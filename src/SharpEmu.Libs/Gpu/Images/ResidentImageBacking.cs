@@ -31,11 +31,15 @@ internal static class ResidentImageBacking
     // backing: the guest renders into it and the display reads it on the GPU
     // side. When the first flip happens before any render, there are no guest
     // bytes to upload, so present a cleared frame instead of treating the
-    // entire range as a fatal read error. Only a range with no backed byte at
-    // all is zero-filled; a range with any backed byte keeps the strict read
-    // below (a hole inside a resident image is still fatal).
+    // entire range as a fatal read error. A streamed image can instead map
+    // only a resident prefix of its range: copy those guest bytes and let the
+    // unmapped tail read as zero, as uncommitted pages do on the GPU. Both
+    // fallbacks stay strict about backed bytes: a backed page after a hole is
+    // an error, not an empty mip tail, and an unreadable backed byte is never
+    // replaced with a zero.
     internal static bool TryReadOrZeroIfUnbacked(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
         TryRead(backing, address, destination) ||
+        TryReadResidentPrefix(backing, address, destination, allowHoles: false) ||
         ZeroIfUnbacked(backing, address, destination);
 
     private static bool ZeroIfUnbacked(IGuestBackedSpace backing, ulong address, Span<byte> destination)
@@ -65,7 +69,8 @@ internal static class ResidentImageBacking
     }
 
     // Copies the backed prefix page by page and zero-fills the unmapped tail. A backed page
-    // after a hole is not a mip chain, so it is rejected unless allowHoles.
+    // after a hole is not a mip chain, so it is rejected unless allowHoles; neither is a
+    // backed page whose bytes cannot be read, since those bytes cannot be replaced.
     internal static bool TryReadResidentPrefix(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
         TryReadResidentPrefix(backing, address, destination, AllowHoles);
 
@@ -88,10 +93,21 @@ internal static class ResidentImageBacking
                 return false;
             }
 
-            resident = backed && backing.TryReadBacking(address + offset, target);
-            if (!resident)
+            if (!backed)
             {
+                resident = false;
                 target.Clear();
+            }
+            else
+            {
+                // The page holds real guest bytes. A read that fails here must
+                // reach the caller as a failed upload, not become a zeroed hole.
+                if (!backing.TryReadBacking(address + offset, target))
+                {
+                    return false;
+                }
+
+                resident = true;
             }
 
             offset += chunk;

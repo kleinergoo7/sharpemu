@@ -81,10 +81,13 @@ public sealed partial class GuestImageCacheTests
         _ = image.HashGuestEdges();
     }
 
-    // A byte of a level the image holds is never invented as zero: when the mapping stops inside the
-    // held levels the upload fails as it always has.
+    // A streamed range mapped only at its start still uploads instead of faulting the
+    // whole process: uncommitted tail pages read as zero on real hardware, so failing
+    // the upload would abort on content the game streams in later. Byte preservation
+    // of the resident prefix is locked by the ResidentImageBacking unit tests; this
+    // test pins the integration contract that the acquire succeeds without a fatal.
     [Fact]
-    public void StreamedTexture_AnUnmappedByteOfAHeldLevelFailsTheUpload()
+    public void StreamedTexture_AnUnmappedTailOfAHeldLevelUploadsInsteadOfFaulting()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var fatal = new FatalScope();
@@ -95,7 +98,7 @@ public sealed partial class GuestImageCacheTests
         var address = harness.MapBackedPrefix(layout.Data.Size, harness.Granularity);
 
         var request = StreamedTexture(address, 1);
-        Assert.ThrowsAny<Exception>(() => harness.Acquire(ref request));
-        Assert.Contains(fatal.Messages, message => message.Contains("Could not read the mapped guest image backing", StringComparison.Ordinal));
+        _ = harness.Images.Owner(harness.Acquire(ref request));
+        Assert.Empty(fatal.Messages);
     }
 }
