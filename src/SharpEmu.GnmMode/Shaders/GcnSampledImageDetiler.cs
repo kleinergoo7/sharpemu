@@ -56,6 +56,9 @@ internal sealed class GcnSampledImageDetiler(
     // GPU shadow addresses and when they were last referenced, so idle shadows
     // can be reclaimed without racing in-flight GPU work.
     private readonly ConcurrentDictionary<ulong, long> _gpuShadowLastUse = new();
+    // Shadow addresses a caller is using right now. Reclaim must not release them: the GPU
+    // detile writes into the destination outside _gate, and a 1 s idle timer is not a fence.
+    private readonly HashSet<ulong> _inFlight = new();
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
         bool Pow2, GuestPixelFormat Format, bool Thick, bool Macro);
@@ -157,7 +160,8 @@ internal sealed class GcnSampledImageDetiler(
             var found = false;
             foreach (var entry in _shadows)
             {
-                if (epoch - entry.Value.Verified < 2 || entry.Value.Verified >= oldestVerified)
+                if (epoch - entry.Value.Verified < 2 || entry.Value.Verified >= oldestVerified ||
+                    _inFlight.Contains(entry.Value.Address))
                     continue;
                 oldestVerified = entry.Value.Verified;
                 oldestKey = entry.Key;
@@ -183,7 +187,8 @@ internal sealed class GcnSampledImageDetiler(
             var found = false;
             foreach (var entry in _reservations)
             {
-                if (!_preparedKeys.ContainsKey(entry.Key) || entry.Value.Tick >= oldestTick)
+                if (!_preparedKeys.ContainsKey(entry.Key) || entry.Value.Tick >= oldestTick ||
+                    _inFlight.Contains(entry.Key))
                     continue;
                 oldestTick = entry.Value.Tick;
                 oldestAddress = entry.Key;
@@ -217,7 +222,7 @@ internal sealed class GcnSampledImageDetiler(
             {
                 var address = entry.Value.Address;
                 if (!_gpuShadowLastUse.TryGetValue(address, out var used) || now - used < 1000 ||
-                    _preparedKeys.ContainsKey(address) || used >= oldestGpuUse)
+                    _preparedKeys.ContainsKey(address) || _inFlight.Contains(address) || used >= oldestGpuUse)
                     continue;
                 oldestGpuUse = used;
                 oldestGpuAddress = address;
@@ -252,7 +257,8 @@ internal sealed class GcnSampledImageDetiler(
     private bool ReleaseReservation(ulong address, out ulong size)
     {
         size = 0;
-        if (address == 0 || release is null || !_reservations.TryGetValue(address, out var reservation))
+        if (address == 0 || release is null || _inFlight.Contains(address) ||
+            !_reservations.TryGetValue(address, out var reservation))
             return false;
         if (!release(address, reservation.Size))
             return false;
@@ -779,10 +785,21 @@ internal sealed class GcnSampledImageDetiler(
             }
             _gpuShadows[key] = new GpuShadow(address, geometry, default);
             _gpuShadowLastUse[address] = Environment.TickCount64;
+            _inFlight.Add(address);
         }
-        if (!images.TryDetileMemory(key.Source, geometry.SourceBytes, address, (geometry.DestinationBytes + 3) & ~3UL,
-                geometry.Transfers))
-            return false;
+
+        try
+        {
+            if (!images.TryDetileMemory(key.Source, geometry.SourceBytes, address, (geometry.DestinationBytes + 3) & ~3UL,
+                    geometry.Transfers))
+                return false;
+        }
+        finally
+        {
+            lock (_gate)
+                _inFlight.Remove(address);
+        }
+
         lock (_gate)
             _gpuShadows[key] = new GpuShadow(address, geometry, buffers.MarkContents(key.Source, geometry.SourceBytes));
         GnmImageProfile.GpuDetiled();
