@@ -279,9 +279,11 @@ public static partial class NpManagerExports
         // matching the sibling queries. Value-returning queries (GetState,
         // HasSignedUp, GetNpReachabilityState) correctly differ by returning
         // data + OK (np_manager.cpp:641-678, 726-746).
-        // shadPS4 zeroes *account_id before returning SIGNED_OUT
-        // (np_manager.cpp:579-592), but the sibling SharpEmu queries leave
-        // buffers untouched on error, so this keeps the single offline idiom.
+        // shadPS4 zeroes *account_id before returning SIGNED_OUT (np_manager.cpp:579-592).
+        // Leaving the previous identity's bytes behind lets a title read a stale account
+        // even though the query failed, so clear the 8-byte id like the reference.
+        Span<byte> cleared = stackalloc byte[sizeof(ulong)];
+        _ = ctx.Memory.TryWrite(accountIdAddress, cleared);
         return SetReturn(ctx, NpErrorSignedOut);
     }
 
