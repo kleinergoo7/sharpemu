@@ -39,11 +39,11 @@ public static class GcnStorageImageLowering
         // layouts still need a physical pass that does not exist here.
         // Tile 0 is plain linear: only tiles 13/19 are microtiled, so with no
         // detile flag its stores ride the same typed-buffer tail as tiles 8/31
-        // (Expand's tile-13/19 adjustments stay inert). Loads stay on the
-        // warned-zero path: TryLower routes tile-0 loads to the native-image
-        // fallback (CompareNativeTile), whose descriptor lowering does not
-        // serve tile 0 yet, so normalized load words would be dead. A tile-0
-        // detile flag still takes the loud unsupported path below.
+        // (Expand's tile-13/19 adjustments stay inert). Loads select the
+        // native-image fallback (CompareNativeTile), which registers the tile-0
+        // pitch for ResolveTexture; the projection below stays a zero
+        // placeholder for the skipped typed-buffer tail.
+        // A tile-0 detile flag still takes the loud unsupported path below.
         var mipmappedLinearStore = detileNeeded && (layout & (1u << 26)) != 0 && tile is 8 or 31 &&
             (layout & (1u << 10)) != 0 && (layout & ((1u << 11) | (1u << 12))) == 0;
         if (tile is NativeTile or NativeDisplayTile)
