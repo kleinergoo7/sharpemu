@@ -512,7 +512,13 @@ public static partial class AgcExports
         {
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendEntered,
                 queue, submissionId, address, dwordCount);
-            GuestGpu.Current.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots);
+            if (!GuestGpu.Current.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots))
+            {
+                // The submission was dropped after known device loss, so it must not be
+                // reported to the guest as accepted work.
+                return false;
+            }
+
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendReturned,
                 queue, submissionId, address, dwordCount);
             return true;

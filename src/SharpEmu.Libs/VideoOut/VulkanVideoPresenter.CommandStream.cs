@@ -21,7 +21,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static Exception? _presenterStartupFailure;
     internal static Func<ICpuMemory, AgcExports.HeadlessCommandStream>? TestCommandStreamFactory { get; set; }
 
-    public static void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public static bool SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
     {
         SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.PresenterEntered,
             queue, submissionId, address, dwordCount);
@@ -37,7 +37,7 @@ internal static unsafe partial class VulkanVideoPresenter
         if (TestCommandStreamFactory?.Invoke(memory) is { } testStream)
         {
             testStream.Submit(queue, address, dwordCount, submissionId, geometrySnapshots);
-            return;
+            return true;
         }
 
         EnsureStarted(1280, 720);
@@ -59,8 +59,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw new OperationCanceledException("The graphics session is shutting down.");
             }
-            _activePresenter!.EnqueueCommandStream(queue, address, dwordCount, submissionId, geometrySnapshots);
+            var accepted = _activePresenter!.EnqueueCommandStream(queue, address, dwordCount, submissionId, geometrySnapshots);
             Presenter.WakeRenderThread();
+            return accepted;
         }
     }
 
@@ -208,17 +209,12 @@ internal static unsafe partial class VulkanVideoPresenter
             CreateRenderWorkers();
         }
 
-        public void EnqueueCommandStream(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+        public bool EnqueueCommandStream(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
         {
             RenderPhaseProfile.RecordSubmissionArrival();
-            if (queue == 0)
-            {
-                _commandStream.EnqueueGraphics(address, dwordCount, submissionId, geometrySnapshots);
-            }
-            else
-            {
-                _commandStream.EnqueueCompute(queue, address, dwordCount, submissionId, geometrySnapshots);
-            }
+            return queue == 0
+                ? _commandStream.EnqueueGraphics(address, dwordCount, submissionId, geometrySnapshots)
+                : _commandStream.EnqueueCompute(queue, address, dwordCount, submissionId, geometrySnapshots);
         }
 
         // The command stream thread interprets the submissions; this thread runs what it hands over

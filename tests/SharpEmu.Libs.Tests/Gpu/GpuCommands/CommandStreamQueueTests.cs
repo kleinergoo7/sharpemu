@@ -569,7 +569,8 @@ public sealed class CommandStreamQueueTests
         Assert.False(queue.HasPending);
         Assert.Equal(0UL, queue.SubmissionsStarted);
         Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
-        Assert.Equal(stopped ? IdleOutcome.Failed : IdleOutcome.Completed, queue.WaitForIdle());
+        // A dropped submission is not success: the queue fails and releases its waiters.
+        Assert.Equal(IdleOutcome.Failed, queue.WaitForIdle());
         var diagnostic = Assert.Single(diagnostics.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
         Assert.Contains("Dropping command stream submission after device loss", diagnostic);
         Assert.Contains("kind=Graphics", diagnostic);
@@ -670,10 +671,37 @@ public sealed class CommandStreamQueueTests
             Console.SetError(previousErrorWriter);
         }
 
-        Assert.Equal(IdleOutcome.Completed, outcome);
+        // The dropped boundary must not be reported as a completed frame.
+        Assert.Equal(IdleOutcome.Failed, outcome);
         Assert.Equal(0, queue.FrameNumber); // no boundary was accepted, so no frame completed
         Assert.False(queue.HasPending);
         Assert.Equal(0UL, queue.SubmissionsStarted);
+    }
+
+    [Fact]
+    public async Task DeviceLossDrop_FailsQueueAndReleasesIdleWaiters()
+    {
+        var (host, queue) = NewQueue();
+        queue.EnqueueGraphics(Graphics, 2, 1, PooledBytes(2));
+        var waiter = Task.Run(queue.WaitForIdle);
+        Assert.False(waiter.IsCompleted);
+
+        var previousErrorWriter = Console.Error;
+        using var diagnostics = new StringWriter();
+        try
+        {
+            Console.SetError(diagnostics);
+            host.DeviceLost = true;
+            Assert.False(queue.EnqueueGraphics(Graphics, 2, 2, PooledBytes(2)));
+        }
+        finally
+        {
+            Console.SetError(previousErrorWriter);
+        }
+
+        Assert.Equal(IdleOutcome.Failed, await waiter.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.False(queue.HasPending);
+        Assert.Contains("Dropping command stream submission after device loss", diagnostics.ToString());
     }
 
     [Fact]
@@ -700,7 +728,7 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(0, queue.PendingSubmissionCount);
         Assert.False(queue.HasPending);
         Assert.Equal(0UL, queue.SubmissionsStarted);
-        Assert.Equal(IdleOutcome.Completed, queue.WaitForIdle());
+        Assert.Equal(IdleOutcome.Failed, queue.WaitForIdle());
         Assert.Contains("Dropping command stream submission after device loss", diagnostics.ToString());
     }
 

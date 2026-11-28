@@ -47,6 +47,34 @@ public sealed class GuestCacheCollectionRecoveryTests(HeadlessVulkanFixture fixt
         if (_vulkan is null) return;
         using var fatal = new FatalScope();
         var stages = new List<string>();
+        var presenter = CreatePressurePresenter(stages, persistentFailure: true, submitFailure: "ErrorDeviceLost");
+        try
+        {
+            var device = (LoggingTickDevice)presenter.Harness.Worker.Device;
+            await RunBounded(presenter, () => presenter.InvokeMethod("RunGuestCacheCollection", false));
+
+            Assert.Equal(new[] { "initial_wait", "image_eviction", "buffer_eviction", "submission_collection" }, stages);
+            // Genuine device loss makes the scheduler refuse the retry submit.
+            Assert.Equal(1, device.Log.Count(entry => entry == "submit 2"));
+            Assert.True(presenter.GetField<bool>("_deviceLost"));
+            Assert.Empty(fatal.Messages);
+
+            // Let the harness finish its now-abandoned recording during disposal.
+            device.FailSubmit = false;
+        }
+        finally
+        {
+            // Genuine device loss cannot run the scheduler's GPU drains on dispose.
+            await DisposeAfterProductionShutdownBounded(presenter);
+        }
+    }
+
+    [Fact]
+    public async Task RunGuestCacheCollectionPersistentOomDropsTheFrameAndKeepsTheDevice()
+    {
+        if (_vulkan is null) return;
+        using var fatal = new FatalScope();
+        var stages = new List<string>();
         var presenter = CreatePressurePresenter(stages, persistentFailure: true);
         try
         {
@@ -55,10 +83,10 @@ public sealed class GuestCacheCollectionRecoveryTests(HeadlessVulkanFixture fixt
 
             Assert.Equal(new[] { "initial_wait", "image_eviction", "buffer_eviction", "submission_collection" }, stages);
             Assert.Equal(2, device.Log.Count(entry => entry == "submit 2"));
-            Assert.True(presenter.GetField<bool>("_deviceLost"));
+            // Submit OOM is recoverable: drop the frame instead of losing the device.
+            Assert.False(presenter.GetField<bool>("_deviceLost"));
             Assert.Empty(fatal.Messages);
 
-            // Let the harness finish its now-abandoned recording during disposal.
             device.FailSubmit = false;
         }
         finally
@@ -82,7 +110,8 @@ public sealed class GuestCacheCollectionRecoveryTests(HeadlessVulkanFixture fixt
                 stages.Add(stage);
                 if (stage == "image_eviction")
                 {
-                    throw new SubmissionScheduler.DeviceLostException("image eviction submit failed");
+                    throw new SubmissionScheduler.DeviceLostException(
+                        "image eviction submit failed", deviceLost: true);
                 }
             }));
 
@@ -224,7 +253,8 @@ public sealed class GuestCacheCollectionRecoveryTests(HeadlessVulkanFixture fixt
         await dispose;
     }
 
-    private PresenterUnderTest CreatePressurePresenter(List<string> stages, bool persistentFailure)
+    private PresenterUnderTest CreatePressurePresenter(
+        List<string> stages, bool persistentFailure, string submitFailure = "ErrorOutOfDeviceMemory")
     {
         var presenter = new PresenterUnderTest(_vulkan!);
         var device = (LoggingTickDevice)presenter.Harness.Worker.Device;
@@ -239,7 +269,7 @@ public sealed class GuestCacheCollectionRecoveryTests(HeadlessVulkanFixture fixt
             presenter.InvokeMethod("EnsureBatchedGuestCommands");
             device.FailSubmit = persistentFailure;
             device.FailSubmitTimes = persistentFailure ? 0 : 1;
-            device.SubmitFailure = "ErrorOutOfDeviceMemory";
+            device.SubmitFailure = submitFailure;
             Assert.Equal(2UL, (ulong)presenter.InvokeMethod("FlushGuestBatch", true)!);
         });
         return presenter;
