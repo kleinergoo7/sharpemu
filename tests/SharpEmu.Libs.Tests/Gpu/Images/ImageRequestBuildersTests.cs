@@ -690,16 +690,68 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
-    public void DepthTarget_UsesWriteBaseWhenItDiffersFromReadBase()
+    public void DepthTarget_UsesWriteBaseForAWriteOnlyPass()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         var readBase = Base;
         var writeBase = Base + 0x10000;
+        var words = RegisterWords.Depth(readBase, 64, 64, depthTest: false) with { ZWriteBase = writeBase };
+        var result = ImageRequestBuilders.DepthTarget(words, _vulkan.DeviceInfo);
+
+        Assert.NotNull(result);
+        Assert.Equal(writeBase, result.Value.DepthAddress);
+    }
+
+    [Fact]
+    public void DepthTarget_UsesTheWriteBaseWhenTheTestCannotReadDepth()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var readBase = Base;
+        var writeBase = Base + 0x10000;
+        // Compare Always (7) is encoded in DepthControl bits 4-6; the test never reads the
+        // loaded depth value, so a write-only store may target the other surface.
         var words = RegisterWords.Depth(readBase, 64, 64) with { ZWriteBase = writeBase };
         var result = ImageRequestBuilders.DepthTarget(words, _vulkan.DeviceInfo);
 
         Assert.NotNull(result);
         Assert.Equal(writeBase, result.Value.DepthAddress);
+    }
+
+    [Fact]
+    public void DepthTarget_UsesTheReadBaseWhenTheTestInspectsDepth()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        var readBase = Base;
+        var writeBase = Base + 0x10000;
+        // Compare Less (1): the test's result depends on the depth value it loads.
+        var words = RegisterWords.Depth(readBase, 64, 64) with
+        {
+            ZWriteBase = writeBase,
+            DepthControl = (2u | 4u | (1u << 4)),
+        };
+
+        var writer = new StringWriter();
+        var previousError = Console.Error;
+        DepthTargetResolution? result;
+        try
+        {
+            Console.SetError(writer);
+            result = ImageRequestBuilders.DepthTarget(words, _vulkan.DeviceInfo);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // One attachment cannot test against readBase and store into writeBase. Attaching the
+        // write surface would make the depth test read the wrong values, so the read surface is
+        // attached and the loss of the write is reported instead of faulting mid-frame.
+        Assert.NotNull(result);
+        Assert.Equal(readBase, result.Value.DepthAddress);
+        Assert.Contains($"Depth test reads 0x{readBase:X16}", writer.ToString());
+        Assert.Contains($"writes target 0x{writeBase:X16}", writer.ToString());
+        Assert.Empty(fatal.Messages);
     }
 
     [Fact]
