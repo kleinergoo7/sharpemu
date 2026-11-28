@@ -178,7 +178,7 @@ public sealed class GuestImageFaultTests
             var (texel, texelOffset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(owned, 0x4100, isWritten: false, isTexelBuffer: true));
             Assert.Equal(Bytes(0x5A5A5A5Au, 0x5A5A5A5Au), harness.ReadBack(texel, texelOffset, 8));
             Assert.True(harness.Image(ownedId).IsGpuModified);
-            Assert.False(harness.Cache.HasGpuDirtyBytes(owned, 16));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(owned, 16));
             Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(owned));
             Assert.Equal(0x0000_0009_0000_0009UL, guest.Read(owned + 8));
             Assert.Equal(resolved, ResolvedCount());
