@@ -25,7 +25,14 @@ internal static class NpStateCallbackState
     // offline reports Unavailable (np_manager.cpp:641-655).
     internal const int ReachabilityUnavailable = 0;
 
-    internal readonly record struct StateEvent(ulong UserId, int State, int Attempt = 0);
+    // Delivery kinds still owed for a transition. A retry after one callback faults must not
+    // fire the callbacks that already succeeded.
+    internal const int DeliverLegacy = 1;
+    internal const int DeliverCallbackA = 2;
+    internal const int DeliverToolkit = 4;
+    internal const int DeliverAll = DeliverLegacy | DeliverCallbackA | DeliverToolkit;
+
+    internal readonly record struct StateEvent(ulong UserId, int State, int Attempt = 0, int Pending = DeliverAll);
 
     private static readonly object Gate = new();
     private static readonly Queue<StateEvent> Pending = new();
