@@ -50,10 +50,12 @@ internal sealed class GcnSampledImageDetiler(
     private readonly ConcurrentDictionary<ShadowKey, ulong> _preparedShadows = new();
     private readonly ConcurrentDictionary<ulong, ShadowKey> _preparedKeys = new();
     private ulong _reservedBytes;
-    // Every reclaimable scratch reservation (prepared or CPU shadow) with its
-    // size and reservation tick. GPU shadows are deliberately untracked: their
-    // memory is owned by live GPU work, never reclaimed. Guarded by _gate.
+    // Every reclaimable scratch reservation (prepared, CPU shadow or GPU shadow)
+    // with its size and reservation tick. Guarded by _gate.
     private readonly Dictionary<ulong, (ulong Size, long Tick)> _reservations = new();
+    // GPU shadow addresses and when they were last referenced, so idle shadows
+    // can be reclaimed without racing in-flight GPU work.
+    private readonly ConcurrentDictionary<ulong, long> _gpuShadowLastUse = new();
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
         bool Pow2, GuestPixelFormat Format, bool Thick, bool Macro);
@@ -194,8 +196,41 @@ internal sealed class GcnSampledImageDetiler(
                 break;
             _preparedShadows.TryRemove(key, out _);
             _preparedKeys.TryRemove(oldestAddress, out _);
+            foreach (var gpu in _gpuShadows)
+                if (gpu.Value.Address == oldestAddress)
+                    _gpuShadows.TryRemove(gpu.Key, out _);
+            _gpuShadowLastUse.TryRemove(oldestAddress, out _);
             if (evictedAddresses.Count < 8)
                 evictedAddresses.Add(oldestAddress);
+            reclaimedBytes += size;
+            evicted++;
+        }
+        while (_reservedBytes + needed > maxScratchBytes && evicted < MaxReclaimsPerCall)
+        {
+            var oldestGpuAddress = 0UL;
+            var oldestGpuUse = long.MaxValue;
+            var oldestGpuKey = default(ShadowKey);
+            var foundGpu = false;
+            var now = Environment.TickCount64;
+            foreach (var entry in _gpuShadows)
+            {
+                var address = entry.Value.Address;
+                if (!_gpuShadowLastUse.TryGetValue(address, out var used) || now - used < 1000 ||
+                    _preparedKeys.ContainsKey(address) || used >= oldestGpuUse)
+                    continue;
+                oldestGpuUse = used;
+                oldestGpuAddress = address;
+                oldestGpuKey = entry.Key;
+                foundGpu = true;
+            }
+            if (!foundGpu)
+                break;
+            if (!ReleaseReservation(oldestGpuAddress, out var size))
+                break;
+            _gpuShadows.TryRemove(oldestGpuKey, out _);
+            _gpuShadowLastUse.TryRemove(oldestGpuAddress, out _);
+            if (evictedAddresses.Count < 8)
+                evictedAddresses.Add(oldestGpuAddress);
             reclaimedBytes += size;
             evicted++;
         }
@@ -330,6 +365,7 @@ internal sealed class GcnSampledImageDetiler(
                 (preparedAddress == 0 || shadow.Address == preparedAddress))
             {
                 destination = shadow.Address;
+                _gpuShadowLastUse[shadow.Address] = Environment.TickCount64;
                 GnmImageProfile.GpuReused();
                 return true;
             }
@@ -736,8 +772,10 @@ internal sealed class GcnSampledImageDetiler(
                 address = allocated;
                 _reservedBytes += allocationSize;
                 _shadowKeys[address] = key;
+                _reservations[address] = (allocationSize, Environment.TickCount64);
             }
             _gpuShadows[key] = new GpuShadow(address, geometry, default);
+            _gpuShadowLastUse[address] = Environment.TickCount64;
         }
         if (!images.TryDetileMemory(key.Source, geometry.SourceBytes, address, (geometry.DestinationBytes + 3) & ~3UL,
                 geometry.Transfers))
