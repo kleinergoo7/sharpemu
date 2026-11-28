@@ -980,6 +980,183 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(0x00408080u, gcn[0]);
     }
 
+    [Fact]
+    public void MipmappedColorTargetAliasDetilesTheCurrentGuestChain()
+    {
+        var context = Context(0x40000);
+        var id = Map(context);
+        const ulong source = Base + 0x10000;
+        const ulong scratch = Base + 0x20000;
+        const uint pitch = 64;
+        // A single-level tile-14 color attachment registered at the source address.
+        Write(context, Ring, PacketHeader.Make(17, PacketOpcode.SetContextRegister), 0x318,
+            (uint)(source >> 8), pitch / 8 - 1, 63, 0, 10u << 2, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        Assert.Equal(0, Ding(context, id, 17));
+        Assert.True(context.Memory.TryWrite(source, BitConverter.GetBytes(0x12345678u)));
+
+        var frontend = new GcnShaderFrontend(context.Memory, _ => scratch);
+        uint[] gcn =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), 63u | (63u << 14),
+            (9u << 28) | (14u << 20) | (1u << 16) | 0xFAC, // base=0, last=1, pow2 clear
+            (pitch - 1) << 13, 0, 0, 0,
+        ];
+        var original = gcn.ToArray();
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(gcn, ShaderStage.Pixel, 0xE001, "test-mip-target");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+
+        Assert.Equal(original, gcn);
+        Assert.NotEqual(new uint[8], normalized);
+        Assert.DoesNotContain("gcn-mip-layout-unimplemented", writer.ToString());
+        var converted = new TextureDescriptorWords(normalized);
+        Assert.Equal(scratch, converted.BaseAddress);
+        Assert.Equal(0u, converted.BaseLevel);
+        Assert.Equal(1u, converted.MaxMip);
+
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(normalized, shape, 0xE001, 0);
+        Assert.Equal(2u, sampled.Request.Description.Resources.Levels);
+        for (var level = 0; level < 2; level++)
+            Assert.True(sampled.Request.Description.MipLayout[level].Size != 0);
+
+        // Linear mip chains are laid out smallest-first: level 1 (64x32 texels) precedes
+        // level 0, so the detiled level-zero texel sits at MipLayout[0].Offset.
+        var levelOffset = sampled.Request.Description.MipLayout[0].Offset;
+        Assert.Equal(0x2000u, levelOffset);
+        Span<byte> texel = stackalloc byte[4];
+        Assert.True(context.Memory.TryRead(scratch + levelOffset, texel));
+        Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(texel));
+    }
+
+    [Fact]
+    public void MipmappedCompressedColorTargetAliasKeepsTheZeroDescriptor()
+    {
+        var context = Context(0x40000);
+        var id = Map(context);
+        const ulong source = Base + 0x10000;
+        const ulong scratch = Base + 0x20000;
+        // The same attachment with DCC: its rendered image is not in the guest bytes.
+        Write(context, Ring, PacketHeader.Make(17, PacketOpcode.SetContextRegister), 0x318,
+            (uint)(source >> 8), 7, 63, 0, (10u << 2) | (1u << 28), 14, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        Assert.Equal(0, Ding(context, id, 17));
+
+        var frontend = new GcnShaderFrontend(context.Memory, _ => scratch);
+        uint[] gcn =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), 63u | (63u << 14),
+            (9u << 28) | (14u << 20) | (1u << 16) | 0xFAC,
+            63u << 13, 0, 0, 0,
+        ];
+        var original = gcn.ToArray();
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(gcn, ShaderStage.Pixel, 0xE002, "test-mip-target-dcc");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+
+        Assert.Equal(new uint[8], normalized);
+        Assert.Equal(original, gcn);
+        Assert.Contains("gcn-mip-target-compressed-unimplemented", writer.ToString());
+        Span<byte> texel = stackalloc byte[4];
+        Assert.True(context.Memory.TryRead(scratch, texel));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(texel));
+    }
+
+    [Fact]
+    public void MipmappedTargetAliasKeepsAnUnmappedFormatRejection()
+    {
+        var context = Context(0x40000);
+        var id = Map(context);
+        const ulong source = Base + 0x10000;
+        const ulong scratch = Base + 0x20000;
+        Write(context, Ring, PacketHeader.Make(17, PacketOpcode.SetContextRegister), 0x318,
+            (uint)(source >> 8), 7, 63, 0, 10u << 2, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        Assert.Equal(0, Ding(context, id, 17));
+
+        var frontend = new GcnShaderFrontend(context.Memory, _ => scratch);
+        uint[] gcn =
+        [
+            (uint)(source >> 8), 0, 63u | (63u << 14),
+            (9u << 28) | (14u << 20) | (1u << 16) | 0xFAC,
+            63u << 13, 0, 0, 0,
+        ];
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(gcn, ShaderStage.Pixel, 0xE004, "test-mip-target-format");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+
+        Assert.Equal(new uint[8], normalized);
+        Assert.Contains("unmapped-gcn-format:0/0", writer.ToString());
+        Assert.DoesNotContain("gcn-mip-target-compressed-unimplemented", writer.ToString());
+    }
+
+    [Fact]
+    public void MipmappedDepthTargetAliasKeepsTheZeroDescriptor()
+    {
+        var context = Context();
+        var id = Map(context);
+        var cursor = 0u;
+        Write(context, Ring + cursor, PacketHeader.Make(3, PacketOpcode.SetContextRegister),
+            ContextRegisterOffset.DbDepthSizeXy, 63u | (63u << 16));
+        cursor += 3;
+        Write(context, Ring + cursor, PacketHeader.Make(10, PacketOpcode.SetContextRegister), ContextRegisterOffset.DbZInfo,
+            3, 1, 0x00400000, 0x00410000, 0x00400000, 0x00410000, 31u | (15u << 11), 511);
+        cursor += 10;
+        Write(context, Ring + cursor, PacketHeader.Make(3, PacketOpcode.SetContextRegister), ContextRegisterOffset.DbDepthControl, 0x7E);
+        cursor += 3;
+        Write(context, Ring + cursor, PacketHeader.Make(3, PacketOpcode.SetContextRegister), ContextRegisterOffset.DbRenderControl, 0);
+        cursor += 3;
+        Assert.Equal(0, Ding(context, id, cursor));
+
+        var frontend = new GcnShaderFrontend();
+        uint[] gcn =
+        [
+            0x00400000, (4u << 20) | (7u << 26), 63u | (63u << 14),
+            (9u << 28) | (14u << 20) | (1u << 16) | 0xFAC,
+            0, 0, 0, 0,
+        ];
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(gcn, ShaderStage.Pixel, 0xE003, "test-mip-depth-target");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+
+        Assert.Equal(new uint[8], normalized);
+        Assert.Contains("gcn-mip-layout-unimplemented:0-1", writer.ToString());
+    }
+
     [Theory]
     [InlineData(10u, false)]
     [InlineData(10u, true)]
@@ -1140,10 +1317,12 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(1, GnmDriverExports.AreSubmitsAllowed(Context()));
     }
 
-    private static CpuContext Context()
+    private static CpuContext Context() => Context(0x10000);
+
+    private static CpuContext Context(int size)
     {
         GcnShaderFrontend.ResetVertexFetchTargets();
-        return new(new FakeCpuMemory(Base, 0x10000), Generation.Gen4);
+        return new(new FakeCpuMemory(Base, size), Generation.Gen4);
     }
 
     private static void SetMapArguments(CpuContext context, uint dwords)
