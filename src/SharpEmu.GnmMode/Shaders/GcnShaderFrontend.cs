@@ -9,6 +9,7 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.GnmMode.Libraries.VideoOut;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.GnmMode.Shaders;
 
@@ -27,7 +28,13 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         _allocate = allocate ?? (size =>
             GnmVideoOutExports.TryAllocateTrackedShadow(new CpuContext(memory, Generation.Gen4), size, out var address)
                 ? address : null);
-        _imageDetiler = new GcnSampledImageDetiler(memory, _allocate);
+        _imageDetiler = new GcnSampledImageDetiler(memory, _allocate, (address, size) =>
+        {
+            var proxy = new CpuContext(memory, Generation.Gen4);
+            proxy[CpuRegister.Rdi] = address;
+            proxy[CpuRegister.Rsi] = size;
+            return KernelMemoryCompatExports.KernelReleaseDirectMemory(proxy) == 0;
+        });
         _normalizeImageDescriptor = (words, stage, hash, source) =>
             GcnImageDescriptor.Normalize(words, stage, hash, source, _imageDetiler);
     }

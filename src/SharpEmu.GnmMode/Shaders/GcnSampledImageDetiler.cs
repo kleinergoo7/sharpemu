@@ -17,10 +17,15 @@ namespace SharpEmu.GnmMode.Shaders;
 // A PS4-only bridge for GCN thin-1D and thin-2D (macrotiled) surfaces. AGC's
 // linear texture cache must see the result in guest-backed memory, not an
 // ordinary private mapping.
-internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulong?> allocate)
+internal sealed class GcnSampledImageDetiler(
+    ICpuMemory memory,
+    Func<ulong, ulong?> allocate,
+    Func<ulong, ulong, bool>? release = null,
+    ulong maxScratchBytes = GcnSampledImageDetiler.MaxScratchBytes)
 {
     private const int MaxTextureBytes = 64 * 1024 * 1024;
     private const ulong MaxScratchBytes = 1024UL * 1024 * 1024;
+    private const int MaxReclaimsPerCall = 64;
     private const int MaxSynchronizationTraces = 32;
     private const long SynchronizationSummaryInterval = 1000;
     private const int SampleCount = 16;
@@ -45,6 +50,10 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private readonly ConcurrentDictionary<ShadowKey, ulong> _preparedShadows = new();
     private readonly ConcurrentDictionary<ulong, ShadowKey> _preparedKeys = new();
     private ulong _reservedBytes;
+    // Every reclaimable scratch reservation (prepared or CPU shadow) with its
+    // size and reservation tick. GPU shadows are deliberately untracked: their
+    // memory is owned by live GPU work, never reclaimed. Guarded by _gate.
+    private readonly Dictionary<ulong, (ulong Size, long Tick)> _reservations = new();
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
         bool Pow2, GuestPixelFormat Format, bool Thick, bool Macro);
@@ -105,16 +114,111 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             if (_preparedShadows.TryGetValue(key, out destination))
                 return true;
             var size = (geometry.DestinationBytes + 0x3FFFUL) & ~0x3FFFUL;
-            if (_reservedBytes + size > MaxScratchBytes || allocate(size) is not { } address || address == 0 || (address & 0xFF) != 0)
+            if (_reservedBytes + size > maxScratchBytes && !TryReclaim(size))
+            {
+                failure = $"gcn-tile13-backing-unavailable:0x{size:X}";
+                return false;
+            }
+            if (allocate(size) is not { } address || address == 0 || (address & 0xFF) != 0)
             {
                 failure = $"gcn-tile13-backing-unavailable:0x{size:X}";
                 return false;
             }
             _reservedBytes += size;
+            _reservations[address] = (size, Environment.TickCount64);
             _preparedKeys[address] = key;
             _preparedShadows[key] = destination = address;
             return true;
         }
+    }
+
+    // Reclaims scratch reservations until `needed` bytes fit again. Callers
+    // must hold _gate. Cold CPU shadows go first (unverified across a submit
+    // boundary, so the ordered-preparation protocol cannot still reference
+    // them), then the oldest prepared reservations (re-preparable on demand).
+    // Every eviction releases the guest memory and invalidates normalizations,
+    // the same protocol as a moved shadow. Without a release delegate, or
+    // when nothing cold remains, the budget failure is preserved loudly.
+    private bool TryReclaim(ulong needed)
+    {
+        if (release is null)
+            return false;
+        var epoch = Volatile.Read(ref _epoch);
+        var evicted = 0;
+        var reclaimedBytes = 0UL;
+        while (_reservedBytes + needed > maxScratchBytes && evicted < MaxReclaimsPerCall)
+        {
+            var oldestKey = default(ShadowKey);
+            var oldestVerified = long.MaxValue;
+            var found = false;
+            foreach (var entry in _shadows)
+            {
+                if (epoch - entry.Value.Verified < 2 || entry.Value.Verified >= oldestVerified)
+                    continue;
+                oldestVerified = entry.Value.Verified;
+                oldestKey = entry.Key;
+                found = true;
+            }
+            if (!found)
+                break;
+            // Revalidate: a lock-free verification may have refreshed it.
+            if (!_shadows.TryGetValue(oldestKey, out var current) || epoch - current.Verified < 2)
+                continue;
+            if (!ReleaseReservation(current.Address, out var size))
+                break;
+            _shadows.TryRemove(oldestKey, out _);
+            reclaimedBytes += size;
+            evicted++;
+        }
+        while (_reservedBytes + needed > maxScratchBytes && evicted < MaxReclaimsPerCall)
+        {
+            var oldestAddress = 0UL;
+            var oldestTick = long.MaxValue;
+            var found = false;
+            foreach (var entry in _reservations)
+            {
+                if (!_preparedKeys.ContainsKey(entry.Key) || entry.Value.Tick >= oldestTick)
+                    continue;
+                oldestTick = entry.Value.Tick;
+                oldestAddress = entry.Key;
+                found = true;
+            }
+            if (!found)
+                break;
+            if (!_preparedKeys.TryGetValue(oldestAddress, out var key))
+                continue;
+            if (!ReleaseReservation(oldestAddress, out var size))
+                break;
+            _preparedShadows.TryRemove(key, out _);
+            _preparedKeys.TryRemove(oldestAddress, out _);
+            reclaimedBytes += size;
+            evicted++;
+        }
+        if (evicted > 0)
+        {
+            GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.DetileMoved);
+            Console.Error.WriteLine($"[GPU][WARN] GCN detile scratch reclaimed: evicted={evicted} " +
+                $"reclaimed_bytes=0x{reclaimedBytes:X} reserved_bytes=0x{_reservedBytes:X} " +
+                $"budget=0x{maxScratchBytes:X}; evicted textures re-detile on demand.");
+        }
+        return _reservedBytes + needed <= maxScratchBytes;
+    }
+
+    // Drops one reservation: removes every tracking entry, releases the guest
+    // memory, and subtracts the budget. A failed release keeps the accounting
+    // untouched so the budget never claims memory it does not own.
+    private bool ReleaseReservation(ulong address, out ulong size)
+    {
+        size = 0;
+        if (address == 0 || release is null || !_reservations.TryGetValue(address, out var reservation))
+            return false;
+        if (!release(address, reservation.Size))
+            return false;
+        _reservations.Remove(address);
+        _shadowKeys.TryRemove(address, out _);
+        _reservedBytes -= reservation.Size;
+        size = reservation.Size;
+        return true;
     }
 
     internal bool Prepare(ReadOnlySpan<uint> words)
@@ -518,12 +622,20 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
                 return true;
             }
             var allocationSize = (destBytes + 0x3FFFUL) & ~0x3FFFUL;
-            var moved = false;
             if (preparedAddress != 0)
                 shadow = new Shadow(preparedAddress, sample, content, epoch, epoch, 1);
-            else if (!hasShadow || _reservedBytes + allocationSize <= MaxScratchBytes)
+            else if (hasShadow && _reservations.TryGetValue(shadow.Address, out var current) &&
+                current.Size == allocationSize)
             {
-                if (_reservedBytes + allocationSize > MaxScratchBytes)
+                // Same key, same geometry, same allocation size: rewrite the
+                // existing allocation in place. No budget change, no move, and
+                // the address stays valid for every existing reference.
+                _reservations[shadow.Address] = (current.Size, Environment.TickCount64);
+                shadow = new Shadow(shadow.Address, sample, content, epoch, epoch, 1);
+            }
+            else if (!hasShadow || _reservedBytes + allocationSize <= maxScratchBytes)
+            {
+                if (_reservedBytes + allocationSize > maxScratchBytes && !TryReclaim(allocationSize))
                 {
                     failure = $"gcn-tile13-scratch-limit:0x{_reservedBytes:X}+0x{allocationSize:X}";
                     return false;
@@ -534,9 +646,9 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
                     failure = $"gcn-tile13-direct-allocation-failed:0x{allocationSize:X}";
                     return false;
                 }
-                moved = hasShadow;
                 shadow = new Shadow(address.Value, sample, content, epoch, epoch, 1);
                 _reservedBytes += allocationSize;
+                _reservations[address.Value] = (allocationSize, Environment.TickCount64);
                 _shadowKeys[address.Value] = key;
             }
             if (!memory.TryWrite(shadow.Address, linear))
@@ -546,8 +658,6 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             }
             _shadows[key] = shadow with { Sample = sample, Content = content, Epoch = epoch, Verified = epoch, Interval = 1 };
             destination = shadow.Address;
-            if (moved)
-                GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.DetileMoved);
             return true;
         }
     }
@@ -570,7 +680,9 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             else
             {
                 var allocationSize = (geometry.DestinationBytes + 0x3FFFUL) & ~0x3FFFUL;
-                if (_reservedBytes + allocationSize > MaxScratchBytes || allocate(allocationSize) is not { } allocated ||
+                if (_reservedBytes + allocationSize > maxScratchBytes && !TryReclaim(allocationSize))
+                    return false;
+                if (allocate(allocationSize) is not { } allocated ||
                     allocated == 0 || (allocated & 0xFF) != 0)
                     return false;
                 address = allocated;

@@ -713,16 +713,17 @@ public sealed class GcnShaderTests
                 BinaryPrimitives.ReadUInt32LittleEndian(guest.Scratch.AsSpan(offset)));
         }
 
-        // The source descriptor stays unchanged; a changed texel needs a new snapshot.
+        // The source descriptor stays unchanged; a changed texel rewrites the
+        // same scratch snapshot in place, so the address stays stable and no
+        // new allocation is needed.
         BinaryPrimitives.WriteUInt32LittleEndian(guest.Source.AsSpan(16 * 4), 0x12345678);
         Assert.Equal(0, GnmDriverExports.SubmitDone(new CpuContext(guest, Generation.Gen4)));
         var second = normalizer(original, ShaderStage.Pixel, 0xB100DB, "test-tile13");
-        Assert.NotEqual(first, second);
-        Assert.Equal(2, allocations);
-        Assert.Equal(4u, BinaryPrimitives.ReadUInt32LittleEndian(guest.Scratch.AsSpan(4 * 4)));
-        Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(guest.Scratch.AsSpan(0x4000 + 4 * 4)));
+        Assert.Equal(first, second);
+        Assert.Equal(1, allocations);
+        Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(guest.Scratch.AsSpan(4 * 4)));
         Assert.Equal(second, normalizer(original, ShaderStage.Pixel, 0xB100DB, "test-tile13"));
-        Assert.Equal(2, allocations);
+        Assert.Equal(1, allocations);
     }
 
     [Fact]
