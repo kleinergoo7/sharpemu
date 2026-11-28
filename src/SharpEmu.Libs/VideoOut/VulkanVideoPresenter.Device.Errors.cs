@@ -3,6 +3,7 @@
 
 namespace SharpEmu.Libs.VideoOut;
 
+using SharpEmu.Libs.Gpu.Scheduling;
 using Silk.NET.Vulkan;
 
 // This partial identifies Vulkan device-loss failures.
@@ -30,10 +31,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryMarkDeviceLost(Exception exception)
         {
-            // Prefer the typed signal; fall back to the message for losses that
-            // surface through other layers (e.g. Silk.NET bindings).
-            if (exception is not VulkanDeviceLostException &&
-                !exception.Message.Contains(nameof(Result.ErrorDeviceLost), StringComparison.Ordinal))
+            // Only typed failures may mark the device lost. Allocation and invariant exceptions
+            // can mention Vulkan error names without representing loss of the logical device.
+            if (exception is not SubmissionScheduler.DeviceLostException &&
+                exception is not VulkanDeviceLostException)
             {
                 return false;
             }

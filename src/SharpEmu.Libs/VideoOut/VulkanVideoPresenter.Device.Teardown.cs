@@ -3,6 +3,8 @@
 
 namespace SharpEmu.Libs.VideoOut;
 
+using SharpEmu.Libs.Gpu.Scheduling;
+
 // This partial releases Vulkan host infrastructure.
 internal static unsafe partial class VulkanVideoPresenter
 {
@@ -17,7 +19,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            ShutdownScheduler();
+            var skipGpuDrains = _scheduler.DeviceLost || _deviceLost;
+            try
+            {
+                ShutdownScheduler();
+            }
+            catch (SubmissionScheduler.DeviceLostException)
+            {
+                skipGpuDrains = true;
+            }
+
+            skipGpuDrains |= _scheduler.DeviceLost || _deviceLost;
             _occlusionQueries?.Dispose();
             _occlusionQueries = null;
             if (_debugUtils is not null && _debugMessenger.Handle != 0)
@@ -25,9 +37,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 _debugUtils.DestroyDebugUtilsMessenger(_instance, _debugMessenger, null);
             }
             _vulkanReady = false;
-            lock (_queueGate)
+            if (!skipGpuDrains)
             {
-                _vk.DeviceWaitIdle(_device);
+                lock (_queueGate)
+                {
+                    _vk.DeviceWaitIdle(_device);
+                }
             }
 
             // Linked compiles still waiting for admission give up, so neither the prewarm's stop nor the drain below waits for
@@ -37,8 +52,12 @@ internal static unsafe partial class VulkanVideoPresenter
             DrainPendingComputePipelines();
             DrainPendingGraphicsPipelines();
             SavePipelineCache(force: true);
-            DrainFrameSlots();
-            CollectCompletedGuestSubmissions(waitForOldest: false);
+            if (!skipGpuDrains)
+            {
+                DrainFrameSlots();
+                CollectCompletedGuestSubmissions(waitForOldest: false);
+            }
+
             // Submitted slices can still use their uploads after the recording workers exit.
             _arenaPool?.Dispose();
             _arenaPool = null;

@@ -137,49 +137,69 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             try
             {
-                // Drain accepted submissions before closing the relay.
-                // Cancel blocked submissions if a full retry cycle makes no progress.
-                _commandStream.StopAccepting();
-                // The command stream thread ends after its slice; the rest drains here.
-                _commandThread?.Stop(() => RunCommandStreamSlices(long.MaxValue));
-                if (_translation is not null)
-                {
-                    _translation.Sink = null;
-                }
-                var outcome = _commandStream.DrainForShutdown(cancelBlockedOnNoProgress: true);
-                FlushBatchedGuestCommands();
-                StopRenderWorkers();
-                Console.Error.WriteLine(
-                    $"[LOADER][PERF] command_stream submissions={_commandStream.SubmissionsStarted} " +
-                    $"slices={_commandStream.SlicesRun} blocked_retries={_commandStream.BlockedRetries} " +
-                    $"outcome={outcome} fatal=0");
-                SharpEmu.Libs.Gpu.Pipelines.ImageDescriptorTrace.WriteHistory();
-                Console.Error.WriteLine($"[LOADER][PERF] {ShaderCacheCounters.Summary()}");
-                _relay.StopAcceptingWork();
-                _relay.RunPendingCommands();
                 try
                 {
+                    // Drain accepted submissions before closing the relay.
+                    // Cancel blocked submissions if a full retry cycle makes no progress.
+                    _commandStream.StopAccepting();
+                    // The command stream thread ends after its slice; the rest drains here.
+                    _commandThread?.Stop(() => RunCommandStreamSlices(long.MaxValue));
+                    if (_translation is not null)
+                    {
+                        _translation.Sink = null;
+                    }
+                    var outcome = _commandStream.DrainForShutdown(cancelBlockedOnNoProgress: true);
+                    FlushBatchedGuestCommands();
+                    StopRenderWorkers();
+                    Console.Error.WriteLine(
+                        $"[LOADER][PERF] command_stream submissions={_commandStream.SubmissionsStarted} " +
+                        $"slices={_commandStream.SlicesRun} blocked_retries={_commandStream.BlockedRetries} " +
+                        $"outcome={outcome} fatal=0");
+                    SharpEmu.Libs.Gpu.Pipelines.ImageDescriptorTrace.WriteHistory();
+                    Console.Error.WriteLine($"[LOADER][PERF] {ShaderCacheCounters.Summary()}");
+                    _relay.StopAcceptingWork();
+                    _relay.RunPendingCommands();
                     _imageCache.Shutdown();
                     _bufferCache.Shutdown();
+
+                    if (_scheduler.Active)
+                    {
+                        _scheduler.Finish();
+                        _scheduler.WaitForAllPriorityOperations();
+                    }
+                }
+                catch (SubmissionScheduler.DeviceLostException exception)
+                {
+                    // The failed GPU drain cannot be completed. Dispose the caches and device
+                    // without waiting for the lost timeline; scheduler shutdown still runs below.
+                    _deviceLost = true;
+                    Console.Error.WriteLine($"[LOADER][WARN] Skipping GPU drains during device-loss shutdown: {exception.Message}");
                 }
                 finally
                 {
                     GuestGpuMemoryHook.Current?.AttachStores(null, null);
                 }
-
-                if (_scheduler.Active)
-                {
-                    _scheduler.Finish();
-                    _scheduler.WaitForAllPriorityOperations();
-                }
-
-                _scheduler.Shutdown();
             }
             finally
             {
-                // An unmap waiting for the relay to go away must not outlive a failed shutdown.
-                GuestGpuMemoryHook.Current?.AttachGpuQueue(null, null);
-                VideoOutExports.CancelOutstandingFlips();
+                try
+                {
+                    _relay.StopAcceptingWork();
+                    StopRenderWorkers();
+                }
+                finally
+                {
+                    try
+                    {
+                        _scheduler.Shutdown();
+                    }
+                    finally
+                    {
+                        // An unmap waiting for the relay to go away must not outlive a failed shutdown.
+                        GuestGpuMemoryHook.Current?.AttachGpuQueue(null, null);
+                        VideoOutExports.CancelOutstandingFlips();
+                    }
+                }
             }
         }
 

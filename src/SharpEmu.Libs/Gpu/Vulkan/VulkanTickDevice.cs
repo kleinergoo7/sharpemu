@@ -138,7 +138,14 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     public ulong ReadTimeline()
     {
         ulong value;
-        RequireSuccess(_vk.GetSemaphoreCounterValue(_device, _timeline, &value), "vkGetSemaphoreCounterValue");
+        var result = _vk.GetSemaphoreCounterValue(_device, _timeline, &value);
+        if (result == Result.ErrorDeviceLost)
+        {
+            throw new SubmissionScheduler.DeviceLostException(
+                $"vkGetSemaphoreCounterValue failed with {result}", deviceLost: true);
+        }
+
+        RequireSuccess(result, "vkGetSemaphoreCounterValue");
         return value;
     }
 

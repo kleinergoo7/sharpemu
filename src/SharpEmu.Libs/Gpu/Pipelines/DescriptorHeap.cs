@@ -247,7 +247,18 @@ public sealed unsafe class DescriptorHeap : IDisposable
         while (_pendingPools.Count != 0)
         {
             var (pool, tick) = _pendingPools.Dequeue();
-            _scheduler.Timeline.Wait(tick);
+            if (!_scheduler.DeviceLost)
+            {
+                try
+                {
+                    _scheduler.Wait(tick);
+                }
+                catch (SubmissionScheduler.DeviceLostException)
+                {
+                    // The pool's submission was abandoned or the device was lost.
+                }
+            }
+
             _device.Vk.DestroyDescriptorPool(_device.Device, pool, null);
         }
 

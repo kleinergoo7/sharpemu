@@ -77,7 +77,15 @@ internal sealed class FakeTickDevice : IGpuTickDevice
 
     public bool FailSubmit { get; set; }
 
+    public int FailSubmitTimes { get; set; }
+
+    public string SubmitFailure { get; set; } = "VK_ERROR_DEVICE_LOST";
+
     public bool FailWait { get; set; }
+
+    public string? ReadFailure { get; set; }
+
+    public string? WaitFailure { get; set; }
 
     public List<(nint Buffer, ulong Tick, int Waits, int Signals, nint[] Buffers)> Submits { get; } = new();
 
@@ -95,6 +103,17 @@ internal sealed class FakeTickDevice : IGpuTickDevice
     public ulong ReadTimeline()
     {
         Note("read");
+        if (ReadFailure is { } failure)
+        {
+            if (SubmissionScheduler.IsDeviceLostResult(failure))
+            {
+                throw new SubmissionScheduler.DeviceLostException(
+                    $"vkGetSemaphoreCounterValue failed with {failure}", deviceLost: true);
+            }
+
+            throw new InvalidOperationException($"vkGetSemaphoreCounterValue failed with {failure}");
+        }
+
         lock (_gate)
         {
             return _counter;
@@ -104,8 +123,8 @@ internal sealed class FakeTickDevice : IGpuTickDevice
     public bool TryWaitTimeline(ulong tick, out string failure)
     {
         Note($"wait {tick}");
-        failure = "VK_ERROR_DEVICE_LOST";
-        if (FailWait)
+        failure = WaitFailure ?? "VK_ERROR_DEVICE_LOST";
+        if (WaitFailure is not null || FailWait)
         {
             return false;
         }
@@ -162,9 +181,15 @@ internal sealed class FakeTickDevice : IGpuTickDevice
 
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {
-        failure = "VK_ERROR_DEVICE_LOST";
+        failure = SubmitFailure;
         if (FailSubmit)
         {
+            return false;
+        }
+
+        if (FailSubmitTimes > 0)
+        {
+            FailSubmitTimes--;
             return false;
         }
 

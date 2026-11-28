@@ -54,8 +54,17 @@ internal sealed class WorkerCommandPools(SubmissionScheduler scheduler, IRenderi
 
     private void Reclaim()
     {
-        if (_retiring.Count == 0) return;
-        scheduler.Timeline.RefreshCompletedTick();
+        if (_retiring.Count == 0 || scheduler.DeviceLost) return;
+        try
+        {
+            scheduler.Timeline.RefreshCompletedTick();
+        }
+        catch (SubmissionScheduler.DeviceLostException exception)
+        {
+            scheduler.MarkDeviceLost(exception.Message);
+            return;
+        }
+
         var freedShared = false;
         for (var i = _retiring.Count - 1; i >= 0; i--)
         {

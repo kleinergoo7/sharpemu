@@ -58,6 +58,14 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private const int MaxDeferredSubmissions = 8;
     private readonly List<nint> _deferredBuffers = new();
     private readonly List<ulong> _deferredTicks = new();
+    // Priority work for the current tick waits here until that tick is submitted or abandoned.
+    // Older deferred ticks are gated by _deferredTicks and _lastSubmittedTick, avoiding per-submit
+    // set churn on the direct path.
+    private ulong _unsubmittedTick;
+    private readonly HashSet<ulong> _abandonedTicks = new();
+    private int _abandonedTickCount;
+    private ulong _lastSubmittedTick;
+    private bool _deviceLost;
     private static long _deferredSubmissions;
     private static long _batchedSubmissions;
     private const int TickLedgerSize = 4096;
@@ -112,6 +120,152 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
+    private bool IsAbandoned(ulong tick)
+    {
+        if (Volatile.Read(ref _abandonedTickCount) == 0)
+        {
+            return false;
+        }
+
+        lock (_operationLock)
+        {
+            return _abandonedTicks.Contains(tick);
+        }
+    }
+
+    private void AbandonTick(ulong tick)
+    {
+        lock (_operationLock)
+        {
+            if (_unsubmittedTick == tick)
+            {
+                _unsubmittedTick = 0;
+            }
+
+            if (_abandonedTicks.Add(tick))
+            {
+                Volatile.Write(ref _abandonedTickCount, _abandonedTicks.Count);
+            }
+
+            Monitor.PulseAll(_operationLock);
+        }
+    }
+
+    private void AbandonUnsubmittedTicksLocked()
+    {
+        if (_unsubmittedTick != 0)
+        {
+            _abandonedTicks.Add(_unsubmittedTick);
+            _unsubmittedTick = 0;
+        }
+
+        foreach (var tick in _deferredTicks)
+        {
+            _abandonedTicks.Add(tick);
+        }
+
+        Volatile.Write(ref _abandonedTickCount, _abandonedTicks.Count);
+        _deferredBuffers.Clear();
+        _deferredTicks.Clear();
+        Monitor.PulseAll(_operationLock);
+    }
+
+    private void AbandonUnsubmittedTicks()
+    {
+        lock (_operationLock)
+        {
+            AbandonUnsubmittedTicksLocked();
+        }
+    }
+
+    internal void MarkDeviceLost(string message)
+    {
+        lock (_operationLock)
+        {
+            if (_deviceLost)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _deviceLost, true);
+            AbandonUnsubmittedTicksLocked();
+            _pending.Clear();
+            _parked.Clear();
+            _priority.Clear();
+            Monitor.PulseAll(_operationLock);
+        }
+
+        Console.Error.WriteLine($"[GPU][WARN] Scheduler timeline device lost: {message}");
+    }
+
+    // Called with _operationLock held. A direct success normally has no gated priority work, so
+    // it only signals when a callback is queued; enqueueing a later callback supplies its own pulse.
+    private void NoteSubmissionSucceeded(ulong tick)
+    {
+        if (_unsubmittedTick != 0 && _unsubmittedTick <= tick)
+        {
+            _unsubmittedTick = 0;
+        }
+
+        Volatile.Write(ref _lastSubmittedTick, tick);
+        if (_priority.Count != 0)
+        {
+            Monitor.PulseAll(_operationLock);
+        }
+    }
+
+    private bool IsTickUnsubmitted(ulong tick) =>
+        _unsubmittedTick == tick ||
+        (_deferredTicks.Count != 0 &&
+         tick >= _deferredTicks[0] && tick <= _deferredTicks[^1] &&
+         tick > _lastSubmittedTick);
+
+    private void ThrowIfDeviceLost()
+    {
+        if (Volatile.Read(ref _deviceLost))
+        {
+            throw new DeviceLostException("The scheduler device is lost.", deviceLost: true);
+        }
+    }
+
+    private void WaitTimeline(ulong tick)
+    {
+        if (Volatile.Read(ref _deviceLost))
+        {
+            throw new DeviceLostException($"Cannot wait for tick {tick} after device loss.", deviceLost: true);
+        }
+
+        try
+        {
+            _timeline.Wait(tick);
+        }
+        catch (DeviceLostException exception) when (exception.DeviceLost)
+        {
+            MarkDeviceLost(exception.Message);
+            throw;
+        }
+    }
+
+    private void RefreshCompletedTick()
+    {
+        if (Volatile.Read(ref _deviceLost))
+        {
+            throw new DeviceLostException("Cannot refresh the timeline after device loss.", deviceLost: true);
+        }
+
+        try
+        {
+            _timeline.RefreshCompletedTick();
+        }
+        catch (DeviceLostException exception) when (exception.DeviceLost)
+        {
+            MarkDeviceLost(exception.Message);
+            throw;
+        }
+    }
+
+    private void WaitForLastSubmittedTick() => WaitTimeline(Volatile.Read(ref _lastSubmittedTick));
+
     public static string TakeDeferredReport() =>
         FormattableString.Invariant($"deferred_submits={Interlocked.Exchange(ref _deferredSubmissions, 0)} batched_submits={Interlocked.Exchange(ref _batchedSubmissions, 0)}");
 
@@ -149,6 +303,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     }
 
     internal object QueueGate => _device.QueueGate;
+    internal bool DeviceLost => Volatile.Read(ref _deviceLost);
     public ulong CurrentTick => _timeline.CurrentTick;
 
     public ulong CompletedTick => _timeline.CompletedTick;
@@ -175,6 +330,32 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     public static Exception ReadOnlyViolation(string operation) => s_readOnlyViolation!(operation);
 
     public sealed class AbandonedWorkException(string message) : Exception(message);
+
+    // Catchable submit failure: the device was lost or out of memory at vkQueueSubmit2 time.
+    // Unlike Fatal (unknown ticks, bad buffer states), this must not terminate the process.
+    // Recovery is caller-handled: a caller may evict and retry, or drop the frame and mark loss.
+    public sealed class DeviceLostException(string message, bool deviceLost = false) : Exception(message)
+    {
+        public bool DeviceLost { get; } = deviceLost;
+    }
+
+    // Separable mapping for vkQueueSubmit2 failures. Only device loss and out-of-memory are
+    // catchable; every other failure stays on the Fatal path.
+    internal static bool IsDeviceLostResult(string failure) =>
+        !string.IsNullOrEmpty(failure) && failure.Contains("ErrorDeviceLost", StringComparison.Ordinal);
+
+    internal static bool IsDeviceLostFailure(string failure)
+    {
+        if (string.IsNullOrEmpty(failure))
+        {
+            return false;
+        }
+
+        return IsDeviceLostResult(failure) ||
+            failure.Contains("ErrorOutOfDeviceMemory", StringComparison.Ordinal) ||
+            failure.Contains("ErrorOutOfHostMemory", StringComparison.Ordinal) ||
+            failure.Contains("Not enough memory", StringComparison.OrdinalIgnoreCase);
+    }
 
     // Report the fatal error, then return an exception to stop the caller.
     internal static Exception Fatal(string message)
@@ -253,35 +434,63 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        if (!_command.IsInvalid)
+        try
         {
-            Submit();
-        }
-
-        _timeline.Wait(CurrentTick - 1);
-        RunCompletedOperations();
-        WaitForAllPriorityOperations();
-        lock (_operationLock)
-        {
-            _stopRequested = true;
-            Monitor.PulseAll(_operationLock);
-        }
-
-        _priorityThread.Join();
-        lock (_operationLock)
-        {
-            if (_pending.Count != 0 || _priority.Count != 0 || _priorityActive)
+            if (!Volatile.Read(ref _deviceLost) && !_command.IsInvalid)
             {
-                throw Fatal("The scheduler closed before all queued operations completed.");
+                try
+                {
+                    Submit();
+                }
+                catch (DeviceLostException ex)
+                {
+                    // Nothing left to flush after a failed shutdown submit. Only the typed
+                    // device-loss/out-of-memory signal is recoverable; Fatal still propagates.
+                    Console.Error.WriteLine($"[GPU][WARN] Scheduler shutdown skipped submit after device loss/out-of-memory: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            // A failed TrySubmit reserved a tick but cannot signal it. Retire only work that
+            // actually reached the device, unless the device itself is known to be lost.
+            AbandonUnsubmittedTicks();
+            if (!Volatile.Read(ref _deviceLost))
+            {
+                try
+                {
+                    WaitForLastSubmittedTick();
+                    RunCompletedOperations();
+                }
+                catch (DeviceLostException exception) when (exception.DeviceLost)
+                {
+                    MarkDeviceLost(exception.Message);
+                }
             }
 
-            _state = OperationState.Closed;
-            Monitor.PulseAll(_operationLock);
-        }
+            WaitForAllPriorityOperations();
+            lock (_operationLock)
+            {
+                _stopRequested = true;
+                Monitor.PulseAll(_operationLock);
+            }
 
-        if (Volatile.Read(ref _disposeRequested))
-        {
-            DisposeDeviceOnceClosed();
+            _priorityThread.Join();
+            lock (_operationLock)
+            {
+                if (_pending.Count != 0 || _priority.Count != 0 || _priorityActive)
+                {
+                    throw Fatal("The scheduler closed before all queued operations completed.");
+                }
+
+                _state = OperationState.Closed;
+                Monitor.PulseAll(_operationLock);
+            }
+
+            if (Volatile.Read(ref _disposeRequested))
+            {
+                DisposeDeviceOnceClosed();
+            }
         }
     }
 
@@ -341,6 +550,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public ulong FlushDeferred(ReadOnlySpan<RecordingBuffer> trailing)
     {
+        ThrowIfDeviceLost();
         if (_command.IsInvalid)
         {
             throw Fatal("Cannot submit without a command buffer that is recording.");
@@ -370,6 +580,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 tick = _timeline.ReserveTick();
             }
 
+            // Publish the gate before a completion callback can observe and wait for the tick.
+            _deferredTicks.Add(tick);
             if (_completed is { } completed)
             {
                 var reserved = tick;
@@ -384,7 +596,6 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _deferredBuffers.Add(recording.Buffer);
         }
 
-        _deferredTicks.Add(tick);
         NoteReserved(tick, System.Diagnostics.Stopwatch.GetTimestamp(), submitted: false);
         _command.Submitted(tick);
         foreach (var recording in trailing)
@@ -397,6 +608,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         if (_deferredTicks.Count >= MaxDeferredSubmissions)
         {
             _submitsAtLimit.Increment();
+            // Auto-drain exposes the same caller-handled failure. The presenter's frame catch
+            // drops the frame; the deferred ticks stay retryable until recovery or shutdown.
             SubmitDeferred();
         }
 
@@ -406,6 +619,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public void SubmitDeferred()
     {
+        ThrowIfDeviceLost();
         if (_deferredTicks.Count == 0)
         {
             return;
@@ -428,16 +642,37 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             if (submitted)
             {
                 NoteDeferredSubmitted(System.Diagnostics.Stopwatch.GetTimestamp());
+                _deferredBuffers.Clear();
+                _deferredTicks.Clear();
+                NoteSubmissionSucceeded(last);
             }
         }
 
         if (!submitted)
         {
+            if (IsDeviceLostFailure(failure))
+            {
+                var first = _deferredTicks[0];
+                var deviceLost = IsDeviceLostResult(failure);
+                var message =
+                    $"vkQueueSubmit2 failed for the deferred buffers: {failure}, ticks={first}-{last} " +
+                    $"count={_deferredTicks.Count} buffers={_deferredBuffers.Count} tick={last}";
+                Console.Error.WriteLine(
+                    $"[GPU][ERROR] vkQueueSubmit2 device-lost/out-of-memory for the deferred buffers: {failure}, " +
+                    $"ticks={first}-{last} count={_deferredTicks.Count} buffers={_deferredBuffers.Count} " +
+                    $"known_completed_tick={_timeline.CompletedTick} — recovery is caller-handled.");
+                foreach (var entry in FormatRecentSubmissions())
+                    Console.Error.WriteLine($"[GPU][ERROR] {entry}");
+                if (deviceLost)
+                {
+                    MarkDeviceLost(failure);
+                }
+
+                throw new DeviceLostException(message, deviceLost);
+            }
+
             throw Fatal($"vkQueueSubmit failed for the deferred buffers: {failure}, tick={last}");
         }
-
-        _deferredBuffers.Clear();
-        _deferredTicks.Clear();
     }
 
     public void EnsureSubmitted(ulong tick)
@@ -452,19 +687,20 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     public void FlushAndWait()
     {
         var tick = Submit();
-        _timeline.Wait(tick);
+        WaitTimeline(tick);
         BeginNextCommandBuffer();
     }
 
     public void Finish()
     {
+        ThrowIfDeviceLost();
         RequireActiveScheduler();
         if (!_command.IsInvalid)
         {
             Submit();
         }
 
-        _timeline.Wait(CurrentTick - 1);
+        WaitForLastSubmittedTick();
         BeginNextCommandBuffer();
         RunCompletedOperations();
     }
@@ -502,6 +738,12 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal($"Cannot wait for a tick that has not been issued: {tick} > {CurrentTick}.");
         }
 
+        if (IsAbandoned(tick))
+        {
+            throw new DeviceLostException(
+                $"Cannot wait for abandoned submission tick {tick}.", deviceLost: Volatile.Read(ref _deviceLost));
+        }
+
         if (tick == CurrentTick)
         {
             RequireActiveScheduler();
@@ -511,25 +753,36 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 throw Fatal($"The submitted tick {submitted} does not match the requested tick {tick}.");
             }
 
-            _timeline.Wait(tick);
+            WaitTimeline(tick);
             BeginNextCommandBuffer();
         }
         else
         {
             EnsureSubmitted(tick);
-            _timeline.Wait(tick);
+            WaitTimeline(tick);
         }
     }
 
     public void RunCompletedOperations()
     {
-        _timeline.RefreshCompletedTick();
+        RefreshCompletedTick();
         for (;;)
         {
             TickWork operation;
             lock (_operationLock)
             {
-                if (_pending.Count == 0 || !_timeline.IsTickComplete(_pending.Peek().Tick))
+                if (_pending.Count == 0)
+                {
+                    return;
+                }
+
+                if (_abandonedTicks.Contains(_pending.Peek().Tick))
+                {
+                    _pending.Dequeue();
+                    continue;
+                }
+
+                if (!_timeline.IsTickComplete(_pending.Peek().Tick))
                 {
                     return;
                 }
@@ -592,6 +845,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         {
             if (_state == OperationState.Open)
             {
+                if (_deviceLost)
+                {
+                    throw new DeviceLostException("Cannot queue deferred work after device loss.", deviceLost: true);
+                }
+
                 if (_unjoinedCuts.Count != 0)
                 {
                     _parked.Enqueue(new ParkedWork(operation, _cutGeneration));
@@ -642,6 +900,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         {
             if (_state != OperationState.Open)
                 throw Fatal("Cannot queue a memory publication after shutdown starts.");
+            if (_deviceLost)
+                throw new DeviceLostException("Cannot queue a memory publication after device loss.", deviceLost: true);
             if (dependencyTick > CurrentTick)
                 throw Fatal("Cannot publish memory for an unknown submission tick.");
             // Keep ready results behind earlier work without attaching them to an unused future tick.
@@ -668,7 +928,14 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         {
             if (_state == OperationState.Open)
             {
-                _priority.Enqueue(new TickWork(operation, CurrentTick));
+                if (_deviceLost)
+                {
+                    throw new DeviceLostException("Cannot queue priority work after device loss.", deviceLost: true);
+                }
+
+                var tick = CurrentTick;
+                _unsubmittedTick = tick;
+                _priority.Enqueue(new TickWork(operation, tick));
                 Monitor.Pulse(_operationLock);
                 return;
             }
@@ -723,12 +990,17 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public bool IsTickComplete(ulong tick)
     {
+        if (Volatile.Read(ref _deviceLost))
+        {
+            throw new DeviceLostException($"Cannot query tick {tick} after device loss.", deviceLost: true);
+        }
+
         if (_timeline.IsTickComplete(tick))
         {
             return true;
         }
 
-        _timeline.RefreshCompletedTick();
+        RefreshCompletedTick();
         return _timeline.IsTickComplete(tick);
     }
 
@@ -774,6 +1046,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     // buffers were ended by their recording threads and execute after the current buffer.
     public ulong Submit(SubmitBundle? bundle = null, ReadOnlySpan<RecordingBuffer> trailing = default)
     {
+        ThrowIfDeviceLost();
         var submit = bundle == null ? new SubmitBundle() : new SubmitBundle(bundle);
         if (_command.IsInvalid)
         {
@@ -822,7 +1095,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 {
                     _submitsFolded.Increment();
                     NoteDeferredSubmitted(now);
+                    _deferredBuffers.Clear();
+                    _deferredTicks.Clear();
                 }
+
+                NoteSubmissionSucceeded(tick);
             }
 
             if (submitted && _completed is { } completed)
@@ -835,8 +1112,6 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         if (submitted && deferred != 0)
         {
             Interlocked.Increment(ref _batchedSubmissions);
-            _deferredBuffers.Clear();
-            _deferredTicks.Clear();
         }
 
         if (MeshDrawTrace.Enabled) MeshDrawTrace.Submitted((ulong)buffers[deferred], tick, submitted, failure);
@@ -845,6 +1120,34 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             Console.Error.WriteLine($"[GPU][ERROR] submission history known_completed_tick={_timeline.CompletedTick}");
             foreach (var entry in FormatRecentSubmissions())
                 Console.Error.WriteLine($"[GPU][ERROR] {entry}");
+            // End() already closed the recordings. Retire their ring slots without reusing an
+            // executable command buffer that was never submitted, and release failed-tick callbacks.
+            _command.Abandon();
+            foreach (var recording in trailing)
+            {
+                recording.Abandon();
+            }
+
+            AbandonTick(tick);
+            if (IsDeviceLostFailure(failure))
+            {
+                var deviceLost = IsDeviceLostResult(failure);
+                var message =
+                    $"vkQueueSubmit2 failed: {failure}, tick={tick} buffers={buffers.Length} deferred={deferred} " +
+                    $"debug_op={_command.DebugOp} debug_submit={_command.DebugSubmitId} " +
+                    $"args={_command.DebugArg0},{_command.DebugArg1},{_command.DebugArg2},{_command.DebugArg3},0x{_command.DebugArg4:X16}";
+                Console.Error.WriteLine(
+                    $"[GPU][ERROR] vkQueueSubmit2 device-lost/out-of-memory: {failure}, tick={tick} " +
+                    $"buffers={buffers.Length} deferred={deferred} debug_op={_command.DebugOp} " +
+                    $"debug_submit={_command.DebugSubmitId} — recovery is caller-handled.");
+                if (deviceLost)
+                {
+                    MarkDeviceLost(failure);
+                }
+
+                throw new DeviceLostException(message, deviceLost);
+            }
+
             throw Fatal(
                 $"vkQueueSubmit failed: {failure}, tick={tick} debug_op={_command.DebugOp} debug_submit={_command.DebugSubmitId} " +
                 $"args={_command.DebugArg0},{_command.DebugArg1},{_command.DebugArg2},{_command.DebugArg3},0x{_command.DebugArg4:X16}");
@@ -882,9 +1185,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         for (;;)
         {
             TickWork operation;
+            bool abandoned;
             lock (_operationLock)
             {
-                while (!_stopRequested && _priority.Count == 0)
+                while (!_stopRequested &&
+                       (_priority.Count == 0 || IsTickUnsubmitted(_priority.Peek().Tick)))
                 {
                     Monitor.Wait(_operationLock);
                 }
@@ -895,20 +1200,31 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 }
 
                 operation = _priority.Dequeue();
+                abandoned = _deviceLost || _abandonedTicks.Contains(operation.Tick);
                 _priorityActive = true;
                 _priorityActiveTick = operation.Tick;
             }
 
-            _timeline.Wait(operation.Tick);
-            if (SubmittedAt(operation.Tick) is var submittedAt and not 0)
+            if (!abandoned)
             {
-                _completions.Increment();
-                _completionAfterSubmit.Add(System.Diagnostics.Stopwatch.GetTimestamp() - submittedAt);
-            }
+                try
+                {
+                    WaitTimeline(operation.Tick);
+                    if (SubmittedAt(operation.Tick) is var submittedAt and not 0)
+                    {
+                        _completions.Increment();
+                        _completionAfterSubmit.Add(System.Diagnostics.Stopwatch.GetTimestamp() - submittedAt);
+                    }
 
-            if (!Volatile.Read(ref _stopRequested))
-            {
-                RunDeferredCallback(operation.Callback);
+                    if (!Volatile.Read(ref _stopRequested))
+                    {
+                        RunDeferredCallback(operation.Callback);
+                    }
+                }
+                catch (DeviceLostException exception) when (exception.DeviceLost)
+                {
+                    MarkDeviceLost(exception.Message);
+                }
             }
 
             lock (_operationLock)

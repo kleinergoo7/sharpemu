@@ -365,6 +365,25 @@ public sealed class RecordingBuffer
         Ended = false;
     }
 
+    // An ended but unsubmitted command buffer cannot be begun again without vkResetCommandBuffer.
+    // Keep its ring slot retired until pool destruction; this is safe on an already-lost device.
+    internal void Abandon()
+    {
+        if (IsInvalid)
+        {
+            return;
+        }
+
+        if (!Ended)
+        {
+            throw SubmissionScheduler.Fatal("Cannot abandon a command buffer that is still recording.");
+        }
+
+        _ring.Submitted(Buffer, ulong.MaxValue);
+        Buffer = 0;
+        Ended = false;
+    }
+
     internal void Begin()
     {
         if (_rendering.IsRendering || IsInvalid)

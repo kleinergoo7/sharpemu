@@ -694,6 +694,12 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
 
     public ulong TimelineHandle => _inner.TimelineHandle;
 
+    public bool FailSubmit { get; set; }
+
+    public int FailSubmitTimes { get; set; }
+
+    public string SubmitFailure { get; set; } = "ErrorOutOfDeviceMemory";
+
     public string[] Log
     {
         get
@@ -731,6 +737,17 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
             {
                 Note($"submit {bundle.SignalTicks[i]}");
             }
+        }
+
+        if (FailSubmit || FailSubmitTimes > 0)
+        {
+            if (FailSubmitTimes > 0)
+            {
+                FailSubmitTimes--;
+            }
+
+            failure = SubmitFailure;
+            return false;
         }
 
         return _inner.TrySubmit(buffers, bundle, out failure);
