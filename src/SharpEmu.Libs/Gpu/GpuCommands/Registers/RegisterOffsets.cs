@@ -175,6 +175,16 @@ public static class ShaderRegisterOffset
     public const uint SpiShaderPgmRsrc2Ps = 0x00B;
     public const uint SpiShaderUserDataPs0 = 0x00C;
     public const uint SpiShaderUserAccumPs0 = 0x032;
+    // SH offset 0x46, directly below PGM_LO_VS (SH 0x48 below). RSRC3-family
+    // occupancy-tuning register: no bank field consumes it (see
+    // VertexStageRegisters and the writer, which stores nothing), so the
+    // write is recorded loudly and ignored while the host GPU schedules CUs.
+    public const uint SpiShaderPgmRsrc3Vs = 0x046;
+    // SH offset 0x47, between RSRC3_VS (SH 0x46 above) and PGM_LO_VS (SH 0x48
+    // below). Late-allocation tuning register: no bank field consumes it (see
+    // VertexStageRegisters and the writer, which stores nothing), so the
+    // write is recorded loudly and ignored while the host allocates on demand.
+    public const uint SpiShaderLateAllocVs = 0x047;
     public const uint SpiShaderPgmLoVs = 0x048;
     public const uint SpiShaderPgmHiVs = 0x049;
     public const uint SpiShaderPgmRsrc1Vs = 0x04A;
@@ -191,6 +201,11 @@ public static class ShaderRegisterOffset
     public const uint SpiShaderPgmRsrc2Gs = 0x08B;
     public const uint SpiShaderUserDataGs0 = 0x08C;
     public const uint SpiShaderUserAccumEsGs0 = 0x0B2;
+    // SH offset 0xC7, directly below PGM_LO_ES (SH 0xC8 below). RSRC3-family
+    // occupancy-tuning register: no bank field consumes it (see the writer,
+    // which stores nothing), so the write is recorded loudly and ignored
+    // while the host GPU schedules CUs.
+    public const uint SpiShaderPgmRsrc3Es = 0x0C7;
     public const uint SpiShaderPgmLoEs = 0x0C8;
     public const uint SpiShaderPgmHiEs = 0x0C9;
     public const uint SpiShaderPgmRsrc1Es = 0x0CA;
@@ -207,6 +222,11 @@ public static class ShaderRegisterOffset
     public const uint SpiShaderPgmRsrc2Hs = 0x10B;
     public const uint SpiShaderUserDataHs0 = 0x10C;
     public const uint SpiShaderUserAccumLsHs0 = 0x132;
+    // SH offset 0x147, directly below PGM_LO_LS (SH 0x148 below). RSRC3-family
+    // occupancy-tuning register: no bank field consumes it (see the writer,
+    // which stores nothing), so the write is recorded loudly and ignored
+    // while the host GPU schedules CUs.
+    public const uint SpiShaderPgmRsrc3Ls = 0x147;
     public const uint SpiShaderPgmLoLs = 0x148;
     public const uint SpiShaderPgmHiLs = 0x149;
     public const uint ComputeStartX = 0x204;
@@ -246,7 +266,12 @@ public static class UserConfigRegisterOffset
     public const uint GeUserVgprEn = 0x262;
     public const uint TaCsBcBaseAddr = 0x380;
     public const uint TaCsBcBaseAddrHi = 0x381;
-    public const uint TextureGradientFactors = 0x383;
+    // TEXTURE_GRADIENT_FACTORS is 0x382 per AgcPrimaryRegisterDefaults (Kyty MIT tables, default
+    // value 0x40000040); the versioned Kyty tables (Version8/10/11) list the same value at 0x383.
+    // Accept both loudly: the guest demonstrably writes 0x382, and 0x383 may carry the factors on
+    // other AGC versions. Neither value is modeled (sampler decode uses descriptor words only).
+    public const uint TextureGradientFactors = 0x382;
+    public const uint TextureGradientFactorsAlt = 0x383;
     public const uint TextureGradientControl = 0x384;
     public const uint GdsOaCntl = 0x41D;
     public const uint GdsOaCounter = 0x41E;
