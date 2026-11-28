@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 
@@ -9,38 +10,42 @@ namespace SharpEmu.Libs.Gpu.Images;
 // A texture streamed into its address range maps only its resident mips. A tiled chain puts
 // the mip tail and small levels at the start and level 0 at the end, so the resident part is
 // a backed prefix. The GPU samples only resident levels; the unmapped rest reads as zero.
+// Exact reads use TryRead; uploads use TryReadOrZeroHoles, which zero-fills every unmapped
+// page as an uncommitted page does on the GPU.
 internal static class ResidentImageBacking
 {
     private const ulong Page = 1UL << 12;
 
     // SHARPEMU_IMAGE_BACKING_HOLES=1 (default off): unmapped pages anywhere after the first are zero-filled instead of
-    // failing. Games sample images whose backing has a backed page after a hole, and that failure is
-    // fatal.
+    // failing for the exact read path. Image uploads always zero-fill holes, independently of this opt-in.
     private static readonly bool AllowHoles =
         Environment.GetEnvironmentVariable("SHARPEMU_IMAGE_BACKING_HOLES") == "1";
+
+    private const int MaxWarnedRanges = 1024;
+
+    private static readonly ConcurrentDictionary<(ulong Address, ulong Size), byte> WarnedHoleRanges = new();
+
+    // The exact full-range read is shared by the strict path and the upload path. A partial
+    // backing must never look like a complete read; each caller handles it differently.
+    private static bool TryReadExact(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
+        backing.TryReadBacking(address, destination) ||
+        KernelMemoryCompatExports.TryReadPrtBacking(backing, address, destination);
 
     // Reads image bytes from CPU-visible backing or PRT backing. A streamed texture's image holds only its
     // resident levels and its upload reads only their bytes, so an unmapped byte inside them is an error,
     // not a level to zero; SHARPEMU_IMAGE_BACKING_HOLES=1 still zero-fills the unmapped pages instead.
     internal static bool TryRead(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
-        backing.TryReadBacking(address, destination) ||
-        KernelMemoryCompatExports.TryReadPrtBacking(backing, address, destination) ||
+        TryReadExact(backing, address, destination) ||
         AllowHoles && TryReadResidentPrefix(backing, address, destination, allowHoles: true);
 
-    // A GPU-direct display buffer can be registered without any CPU-visible
-    // backing: the guest renders into it and the display reads it on the GPU
-    // side. When the first flip happens before any render, there are no guest
-    // bytes to upload, so present a cleared frame instead of treating the
-    // entire range as a fatal read error. A streamed image can instead map
-    // only a resident prefix of its range: copy those guest bytes and let the
-    // unmapped tail read as zero, as uncommitted pages do on the GPU. Both
-    // fallbacks stay strict about backed bytes: a backed page after a hole is
-    // an error, not an empty mip tail, and an unreadable backed byte is never
-    // replaced with a zero.
-    internal static bool TryReadOrZeroIfUnbacked(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
-        TryRead(backing, address, destination) ||
-        TryReadResidentPrefix(backing, address, destination, allowHoles: false) ||
-        ZeroIfUnbacked(backing, address, destination);
+    // Image uploads feed the GPU, where an unmapped (uncommitted or sparse) page reads as zero.
+    // Copy every backed page and zero-fill every hole, including a backed page after a hole and
+    // an unbacked tail, and report the hole once per range. Only a backed page whose bytes
+    // cannot be read fails: real guest bytes cannot be replaced with a zero fill.
+    internal static bool TryReadOrZeroHoles(IGuestBackedSpace backing, ulong address, Span<byte> destination) =>
+        TryReadExact(backing, address, destination) ||
+        ZeroIfUnbacked(backing, address, destination) ||
+        TryReadZeroingHoles(backing, address, destination);
 
     private static bool ZeroIfUnbacked(IGuestBackedSpace backing, ulong address, Span<byte> destination)
     {
@@ -51,8 +56,8 @@ internal static class ResidentImageBacking
         }
 
         // Zero-fill only when no byte of the range is backed. A range with an
-        // unbacked head but a backed tail still holds real bytes, so it must
-        // fall through to the fatal read instead of being silently cleared.
+        // unbacked head but a backed tail still holds real bytes, so it falls
+        // through to the per-page upload fallback instead of being cleared whole.
         for (ulong offset = 0; offset < size;)
         {
             var chunk = Math.Min(Page - ((address + offset) & (Page - 1)), size - offset);
@@ -66,6 +71,63 @@ internal static class ResidentImageBacking
 
         destination.Clear();
         return true;
+    }
+
+    private static bool TryReadZeroingHoles(IGuestBackedSpace backing, ulong address, Span<byte> destination)
+    {
+        var size = (ulong)destination.Length;
+        if (size == 0)
+        {
+            return false;
+        }
+
+        var backedPages = 0;
+        var holePages = 0;
+        ulong holeBytes = 0;
+        for (ulong offset = 0; offset < size;)
+        {
+            var chunk = Math.Min(Page - ((address + offset) & (Page - 1)), size - offset);
+            var target = destination.Slice((int)offset, (int)chunk);
+            if (backing.IsBackedRange(address + offset, chunk))
+            {
+                // The page holds real guest bytes. A read that fails here must reach the
+                // caller as a failed upload, not become a zeroed hole.
+                if (!backing.TryReadBacking(address + offset, target))
+                {
+                    return false;
+                }
+
+                backedPages++;
+            }
+            else
+            {
+                target.Clear();
+                holePages++;
+                holeBytes += chunk;
+            }
+
+            offset += chunk;
+        }
+
+        if (holeBytes != 0)
+        {
+            WarnHolesOnce(address, size, backedPages, holePages, holeBytes);
+        }
+
+        return true;
+    }
+
+    private static void WarnHolesOnce(ulong address, ulong size, int backedPages, int holePages, ulong holeBytes)
+    {
+        if (WarnedHoleRanges.Count >= MaxWarnedRanges || !WarnedHoleRanges.TryAdd((address, size), 0))
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[GPU][WARN] Image upload zero-filled unmapped guest pages: address=0x{address:X16} size=0x{size:X16} " +
+            $"backed_pages={backedPages} zeroed_pages={holePages} zeroed_bytes=0x{holeBytes:X16}; " +
+            "unmapped pages read as zero on the GPU, backed pages were copied.");
     }
 
     // Copies the backed prefix page by page and zero-fills the unmapped tail. A backed page
