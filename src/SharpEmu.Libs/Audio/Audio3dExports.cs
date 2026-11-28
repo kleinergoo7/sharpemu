@@ -451,7 +451,7 @@ public static class Audio3dExports
         }
 
         if (rate != 0 ||
-            granularity < 0x100 || (granularity & 0xFF) != 0 ||
+            granularity < 0x100 || granularity > 0x4000 || (granularity & 0xFF) != 0 ||
             maxObjects == 0 || queueDepth == 0 ||
             (granularity == 0x100 && queueDepth > 0x40) ||
             (granularity == 0x200 && queueDepth > 0x1F) ||
@@ -773,9 +773,16 @@ public static class Audio3dExports
             return Audio3dErrorNotReady;
         }
 
-        var frameBytes = new byte[port.Granularity * bytesPerSample];
-        var copySamples = Math.Min(numSamples, port.Granularity);
-        if (!ctx.Memory.TryRead(bufferAddress, frameBytes.AsSpan(0, (int)(copySamples * bytesPerSample))))
+        // numSamples is the interleaved total; keep enough of it for the mixer to
+        // infer 2/3/6/8 channels instead of always folding to mono.
+        const uint MaxChannels = 8;
+        if (numSamples > (ulong)port.Granularity * MaxChannels)
+        {
+            return Audio3dErrorInvalidParameter;
+        }
+
+        var frameBytes = new byte[numSamples * bytesPerSample];
+        if (!ctx.Memory.TryRead(bufferAddress, frameBytes))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
