@@ -548,7 +548,17 @@ public sealed class CommandStreamQueue
         {
             // A submission accepted before loss must not run, and a queued control barrier
             // must be cancelled rather than executed. DiscardAll releases bytes and wakes
-            // every waiter; EnqueueLocked already refuses new loss-time work.
+            // every waiter; EnqueueLocked already refuses new loss-time work. Do not drain
+            // while another worker is mid-slice: its submission left the queue and its own
+            // failure path clears _processing.
+            lock (_gate)
+            {
+                if (_processing)
+                {
+                    return SliceResult.BlockedWithoutProgress;
+                }
+            }
+
             DiscardAll();
             return SliceResult.NoWork;
         }
