@@ -27,6 +27,7 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
     private readonly SortedList<ulong, Entry> _registered = [];
     private readonly LinkedList<Entry> _recency = [];
     private readonly Entry?[]?[] _pageOwners;
+    private readonly int[] _pageOwnerCounts;
     private readonly ulong _pageSize;
     private readonly ulong _addressSpaceSize;
     private readonly int _pageShift;
@@ -43,10 +44,12 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         _addressSpaceSize = addressSpaceSize;
         var pageCount = addressSpaceSize / pageSize;
         _pageOwners = new Entry?[checked((int)((pageCount - 1) / OwnersPerBlock + 1))][];
+        _pageOwnerCounts = new int[_pageOwners.Length];
     }
 
     public int RegisteredCount => _registered.Count;
     public ulong RegisteredBytes { get; private set; }
+    internal int AllocatedPageOwnerBlocks { get; private set; }
 
     public long RegistrationSerial { get; private set; }
 
@@ -143,7 +146,13 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
 
         // Allocate lookup storage before publishing ownership. Rejected input changes no index.
         for (var block = firstPage >> OwnerBlockBits; block <= (endPage - 1) >> OwnerBlockBits; block++)
-            _pageOwners[block] ??= new Entry?[OwnersPerBlock];
+        {
+            if (_pageOwners[block] is null)
+            {
+                _pageOwners[block] = new Entry?[OwnersPerBlock];
+                AllocatedPageOwnerBlocks++;
+            }
+        }
         var node = entry.RecencyNode ?? new LinkedListNode<Entry>(entry);
         _registered.Add(entry.Address, entry);
         RegistrationSerial++;
@@ -248,6 +257,8 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         _registered.Clear();
         _recency.Clear();
         Array.Clear(_pageOwners);
+        Array.Clear(_pageOwnerCounts);
+        AllocatedPageOwnerBlocks = 0;
         RegisteredBytes = 0;
         foreach (var entry in _allocations)
         {
@@ -276,7 +287,28 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
     }
 
     private Entry? FindPageOwner(ulong page) => _pageOwners[page >> OwnerBlockBits]?[page & (OwnersPerBlock - 1)];
-    private void SetPageOwner(ulong page, Entry? entry) => _pageOwners[page >> OwnerBlockBits]![page & (OwnersPerBlock - 1)] = entry;
+
+    private void SetPageOwner(ulong page, Entry? entry)
+    {
+        var block = page >> OwnerBlockBits;
+        ref var slot = ref _pageOwners[block]![page & (OwnersPerBlock - 1)];
+        var wasOwned = slot is not null;
+        slot = entry;
+        if (wasOwned == (entry is not null)) return;
+        if (entry is not null)
+        {
+            _pageOwnerCounts[block]++;
+            return;
+        }
+
+        // A retired buffer must not leave an empty 1024-entry lookup array behind for each
+        // distinct guest-address block its pages occupied.
+        if (--_pageOwnerCounts[block] == 0)
+        {
+            _pageOwners[block] = null;
+            AllocatedPageOwnerBlocks--;
+        }
+    }
 
     private void ValidateRecencyTick(ulong tick)
     {

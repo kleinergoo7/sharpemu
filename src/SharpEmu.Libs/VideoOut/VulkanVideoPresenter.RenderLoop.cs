@@ -256,9 +256,37 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            PerfOverlay.SetGuestCacheStatistics(
-                _bufferCache.TotalUsedMemory, _imageCache.TotalUsedMemory, _deviceInfo.LiveAllocations, _deviceInfo.PeakAllocations);
+            var bufferBytes = _bufferCache.TotalUsedMemory;
+            var imageBytes = _imageCache.TotalUsedMemory;
+            var liveDeviceAllocations = _deviceInfo.LiveAllocations;
+            var peakDeviceAllocations = _deviceInfo.PeakAllocations;
+            PerfOverlay.SetGuestCacheStatistics(bufferBytes, imageBytes, liveDeviceAllocations, peakDeviceAllocations);
             CollectAbandonedGuestImageVersions();
+            if (MemoryDiagnostics.ShouldLog(now))
+            {
+                MemoryDiagnostics.Log(_deviceInfo, new MemoryDiagnostics.Snapshot
+                {
+                    BufferBytes = bufferBytes,
+                    ImageBytes = imageBytes,
+                    LiveDeviceAllocations = liveDeviceAllocations,
+                    PeakDeviceAllocations = peakDeviceAllocations,
+                    PendingGpuSubmissions = _pendingGuestSubmissions.Count,
+                    PendingCommandSubmissions = _commandStream.PendingSubmissionCount,
+                    PendingPublications = _guestPublications.Count,
+                    PendingImageDestroys = _deferredGuestImageVersionDestroys.Count,
+                    BufferCount = _bufferCache.BufferCount,
+                    ImageCount = _imageCache.ImageCount,
+                    BufferOwnerBlocks = _bufferCache.PageOwnerBlockCount,
+                    HostBufferCachedBytes = _hostBufferPool.CachedBytes,
+                    ArenaChunks = _arenaPool?.ChunkCount ?? 0,
+                    PipelineCount = _pipelineEntries.Count,
+                    ShaderModuleCount = _shaderModules.Count,
+                    SamplerCount = _samplerStore.Count,
+                    BindlessRegionCount = _heapImageViews.Regions.Count + _heapSamplerViews.Regions.Count,
+                    BindlessEntryCount = _heapEntries.Count,
+                    ImageDestroyPendingBytes = _imageCache.PendingDestroyBytes,
+                });
+            }
 
             using var preparationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PresentationPreparation);
             Presentation presentation;

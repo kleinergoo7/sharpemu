@@ -116,6 +116,19 @@ public sealed class ImagePageOwnerTable
     public PageOwnerList? Find(ulong page) =>
         IsValidPage(page) && _firstLevel[page >> SecondLevelBits] is { } bucket ? bucket[page & (BucketEntries - 1)] : null;
 
+    // Drop the per-page list when its last image retires. The sparse bucket arrays and ever-owned
+    // summary stay bounded, but unique guest pages must not retain one empty list each.
+    public bool Remove(ulong page, ResourceSlotIdentifier owner)
+    {
+        if (!IsValidPage(page)) return false;
+        ref var bucket = ref _firstLevel[page >> SecondLevelBits];
+        if (bucket is null) return false;
+        ref var owners = ref bucket[page & (BucketEntries - 1)];
+        if (owners is null || !owners.Remove(owner)) return false;
+        if (owners.IsEmpty) owners = null;
+        return true;
+    }
+
     public PageOwnerList GetOrCreate(ulong page)
     {
         if (!IsValidPage(page))

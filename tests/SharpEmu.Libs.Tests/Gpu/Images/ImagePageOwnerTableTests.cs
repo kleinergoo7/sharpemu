@@ -44,6 +44,23 @@ public sealed class ImagePageOwnerTableTests
     }
 
     [Fact]
+    public void Remove_ReclaimsEmptyPageListsAndPreservesSharedOwners()
+    {
+        var table = new ImagePageOwnerTable();
+        var page = 17UL;
+        var address = page << ImagePageOwnerTable.PageBits;
+        table.GetOrCreate(page).Add(Owner(11));
+        table.GetOrCreate(page).Add(Owner(22));
+
+        Assert.True(table.Remove(page, Owner(11)));
+        Assert.Equal(Owner(22), table.Find(page)![0]);
+        Assert.True(table.Remove(page, Owner(22)));
+        Assert.Null(table.Find(page));
+        Assert.False(table.Remove(page, Owner(22)));
+        Assert.True(table.MayHaveOwners(address, 4));
+    }
+
+    [Fact]
     public void RangeAcrossBucketBoundary_UsesTwoBuckets()
     {
         var boundary = (ulong)ImagePageOwnerTable.BucketEntries << ImagePageOwnerTable.PageBits;

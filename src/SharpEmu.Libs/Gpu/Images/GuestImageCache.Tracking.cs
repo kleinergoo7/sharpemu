@@ -53,8 +53,7 @@ public sealed partial class GuestImageCache
 
         for (var page = first; page < lastExclusive; page++)
         {
-            var owners = _pageOwners.Find(page);
-            if (owners == null || !owners.Remove(imageIdentifier))
+            if (!_pageOwners.Remove(page, imageIdentifier))
             {
                 throw SubmissionScheduler.Fatal($"The image is missing from the page owner index: address=0x{image.Description.Data.Address:X16} page={page}.");
             }
