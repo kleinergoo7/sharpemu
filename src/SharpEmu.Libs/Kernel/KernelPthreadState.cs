@@ -13,6 +13,8 @@ internal static class KernelPthreadState
     private const int ThreadObjectSize = 0x1000;
 
     private static readonly ConcurrentDictionary<ulong, ThreadIdentity> Threads = new();
+    private static readonly object HandleCleanupGate = new();
+    private static Action<ulong>[] _handleCleanup = [];
     private static readonly byte[] ZeroThreadObject = new byte[ThreadObjectSize];
     private static long _nextUniqueThreadId = 1;
 
@@ -134,6 +136,36 @@ internal static class KernelPthreadState
         }
 
         Interlocked.Increment(ref _identityGeneration);
+
+        Action<ulong>[] cleanup;
+        lock (HandleCleanupGate)
+        {
+            cleanup = _handleCleanup;
+        }
+
+        foreach (var action in cleanup)
+        {
+            try
+            {
+                action(threadHandle);
+            }
+            catch (Exception)
+            {
+                // One stale per-thread registration must not prevent the thread table cleanup.
+            }
+        }
+    }
+
+    internal static void RegisterThreadHandleCleanup(Action<ulong> cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        lock (HandleCleanupGate)
+        {
+            if (Array.IndexOf(_handleCleanup, cleanup) < 0)
+            {
+                _handleCleanup = [.. _handleCleanup, cleanup];
+            }
+        }
     }
 
     private static ThreadIdentity EnsureGuestThreadIdentity(ulong guestThreadHandle)

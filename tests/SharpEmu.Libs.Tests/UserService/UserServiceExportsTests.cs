@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Np;
 using SharpEmu.Libs.UserService;
 using Xunit;
 
@@ -151,6 +152,38 @@ public sealed class UserServiceExportsTests
         Assert.All(secondResults, r => Assert.Equal(unchecked((int)0x80960007), r));
 
         Assert.Equal(0, UserServiceExports.UserServiceTerminate(setupCtx));
+    }
+
+    [Fact]
+    public void ResetRuntimeStateRedeliversTheBootLoginToTheNextLaunch()
+    {
+        const ulong address = 0x1_0000_0000;
+        var ctx = new CpuContext(new FakeCpuMemory(address, 0x100), Generation.Gen4);
+        Assert.Equal(0, UserServiceExports.UserServiceTerminate(ctx));
+        Assert.Equal(0, UserServiceExports.UserServiceInitialize(ctx));
+        ctx[CpuRegister.Rdi] = address;
+
+        var previous = GuestThreadExecution.EnterGuestThread(0xAAAA);
+        try
+        {
+            Assert.Equal(0, UserServiceExports.UserServiceGetEvent(ctx));
+            while (NpStateCallbackState.TryTakeDispatch(out _, out _, out _, out _, out _))
+            {
+            }
+
+            // A relaunch in the same process resets the runtime without Terminate; the boot
+            // login (and its SignedOut transition) must be delivered again.
+            UserServiceExports.ResetRuntimeState();
+            Assert.Equal(0, UserServiceExports.UserServiceGetEvent(ctx));
+            Assert.True(NpStateCallbackState.TryTakeDispatch(out var transition, out _, out _, out _, out _));
+            Assert.Equal(NpStateCallbackState.StateSignedOut, transition.State);
+            Assert.Equal(0x1000_0000UL, transition.UserId);
+        }
+        finally
+        {
+            GuestThreadExecution.RestoreGuestThread(previous);
+            UserServiceExports.UserServiceTerminate(ctx);
+        }
     }
 
     [Fact]
