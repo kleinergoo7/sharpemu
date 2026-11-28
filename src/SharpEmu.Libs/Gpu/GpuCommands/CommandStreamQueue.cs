@@ -544,6 +544,15 @@ public sealed class CommandStreamQueue
     // Runs one slice of the next unblocked submission on the calling thread.
     public SliceResult ProcessOne()
     {
+        if (_host.DeviceLost)
+        {
+            // A submission accepted before loss must not run, and a queued control barrier
+            // must be cancelled rather than executed. DiscardAll releases bytes and wakes
+            // every waiter; EnqueueLocked already refuses new loss-time work.
+            DiscardAll();
+            return SliceResult.NoWork;
+        }
+
         CommandSubmission? submission = null;
         ControlBarrier? control = null;
         ulong retryGeneration;

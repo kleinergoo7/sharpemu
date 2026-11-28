@@ -679,6 +679,26 @@ public sealed class CommandStreamQueueTests
     }
 
     [Fact]
+    public void DeviceLoss_CancelsQueuedControlBarriers()
+    {
+        var (host, queue) = NewQueue();
+        var worked = false;
+        var cancelled = false;
+        Assert.True(queue.TryEnqueueControlBarrier(() => worked = true, () => cancelled = true));
+        Assert.True(queue.HasPending);
+
+        host.DeviceLost = true;
+        Assert.False(queue.EnqueueGraphics(Graphics, 2, 1, PooledBytes(2)));
+
+        // No queued work may execute after loss; the barrier is cancelled and the queue drained.
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+        Assert.False(worked);
+        Assert.True(cancelled);
+        Assert.False(queue.HasPending);
+        Assert.Empty(host.FatalMessages);
+    }
+
+    [Fact]
     public async Task DeviceLossDrop_FailsQueueAndReleasesIdleWaiters()
     {
         var (host, queue) = NewQueue();
