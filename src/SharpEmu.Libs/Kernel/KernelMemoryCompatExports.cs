@@ -112,9 +112,10 @@ public static partial class KernelMemoryCompatExports
     private static readonly object _guestMountGate = new();
     private static readonly DirectMemoryAllocationMap _directAllocations = new(GuestMemoryLayout.DirectBytes);
     private static readonly Dictionary<ulong, LibcHeapAllocation> _libcAllocations = new();
-    // Every libc allocation change invalidates the per-thread last-hit range, so a freed
-    // block can never be served from the cache. Probes repeat the same range on hot paths,
-    // making this a cheap alternative to the locked linear scan.
+    // Every libc allocation change invalidates the per-thread last-hit range. A free that
+    // lands between the generation read and the cached hit still races exactly like the
+    // locked scan did (the caller's copy is the authority), but hot repeated probes avoid
+    // the global lock and the linear scan.
     private static long _libcAllocationGeneration;
 
     [ThreadStatic]

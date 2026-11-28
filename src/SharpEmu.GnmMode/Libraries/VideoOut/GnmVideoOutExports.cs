@@ -157,7 +157,8 @@ public static class GnmVideoOutExports
                         _displayTargets[destination] = target;
                 }
             }
-        GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
+
+            GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
         }
         var originalAttribute = context[CpuRegister.R8];
         if (!context.TryReadUInt32(originalAttribute, out var originalFormat))
