@@ -714,12 +714,9 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(combinedId, harness.Image(proxy).DepthOwner);
         Assert.False(harness.Image(proxy).Backing.Exists);
 
-        // GC under pressure defers the depth plane and retires the proxy with the image.
-        if (!harness.Image(combinedId).IsGpuModified)
-        {
-            harness.MarkGpuWritten(combinedId);
-        }
-
+        // GC under pressure retires the depth plane and the stencil proxy together. (A
+        // GPU-written depth plane is covered by GuestImageCacheTests.MarkGpuWritten_*; this
+        // case keeps its guest bytes.)
         harness.Write(depthAddress, Bytes(0.125f));
         var tick = harness.Scheduler.CurrentTick;
         harness.Worker.Run(() =>
@@ -728,12 +725,10 @@ public sealed unsafe partial class GuestImageCacheTests
             harness.Images.ResetRecency(new[] { combinedId }, 81);
             harness.Images.RunGarbageCollector();
         });
+
         Assert.False(harness.Images.Contains(combinedId));
         Assert.False(harness.ProxyAt(stencilAddress, 0x10000).IsValid);
-        Assert.Equal(tick, harness.Scheduler.CurrentTick);
         Assert.Equal(0.125f, BitConverter.ToSingle(harness.Read(depthAddress, 4)));
-        harness.Finish();
-        Assert.Equal(0.75f, BitConverter.ToSingle(harness.Read(depthAddress, 4)));
         harness.Shutdown();
     }
 

@@ -812,41 +812,36 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             throw SubmissionScheduler.ReadOnlyViolation("gpu written");
         }
 
-        // Admission precedes the image lock (GuestWriteReservations.cs:303). Only an explicit
-        // GPU write publishes dirty bytes; view acquisition never reaches this method. Depth
-        // and stencil planes keep their native-only ownership and are left untouched.
-        GuestSpan range = default;
-        var publish = false;
+        // Capture the image whose draw wrote these bytes. A concurrent re-register or resize
+        // retires it; publishing the write then must not fault, and must not take ownership of
+        // whatever now occupies its slot.
+        CachedImage written;
+        GuestSpan dataRange;
         using (_lock.Read())
         {
-            var image = _slots[imageIdentifier];
-            if (!image.Registered || image.DepthOwner.IsValid)
+            if (_slots.TryGet(imageIdentifier) is not { Registered: true } image || image.DepthOwner.IsValid)
             {
-                throw SubmissionScheduler.Fatal($"An image that is not available cannot be marked GPU-written: address=0x{image.Description.Data.Address:X16} registered={image.Registered} proxy={image.DepthOwner.IsValid}.");
+                return;
             }
 
-            if (!image.Description.IsDepth && ImageDescription.IsValidRange(image.Description.Data))
-            {
-                range = image.Description.Data;
-                publish = true;
-            }
+            written = image;
+            dataRange = image.Description.Data;
         }
 
-        if (publish)
-        {
-            // Force the image's current native bytes into the buffer before publishing the dirty
-            // range. A later TrySynchronizeCpuRead can then only download those current bytes.
-            // This reuses the raw/formatted write publication path; publishing clears IsGpuModified,
-            // so an already scheduled readback becomes a no-op instead of publishing twice.
-            PublishImagesUnderFormattedWrite(range.Address, range.Size);
-            _bufferCache.MarkGpuImageWrite(range.Address, range.Size);
-        }
+        // Force the current native bytes of the attachment into the buffer before claiming the
+        // range. This covers depth as well as color: a later CPU read must see the bytes the GPU
+        // wrote, not stale guest memory. A stencil plane has no backing image of its own; its
+        // association is published through TakeStencilOwnership and its watch must stay intact.
+        PublishImageWriteRange(dataRange);
 
         using var held = _lock.Hold();
-        var current = _slots[imageIdentifier];
-        if (!current.Registered || current.DepthOwner.IsValid || (publish && current.Description.Data != range))
+        if (_slots.TryGet(imageIdentifier) is not { Registered: true } current ||
+            !ReferenceEquals(current, written) || current.DepthOwner.IsValid)
         {
-            throw SubmissionScheduler.Fatal($"The GPU-written image changed during publication: address=0x{current.Description.Data.Address:X16}.");
+            // The benign race: the image was re-registered or resized during publication. The
+            // old image's bytes above are still published; the replacement refreshes from guest
+            // memory when it is next used.
+            return;
         }
 
         RecordResourceHistory("gpu-image-written", current.Description.Data.Address, current.Description.Data.Size,
@@ -857,6 +852,17 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             TakeStencilOwnership(imageIdentifier, current);
         }
+    }
+
+    private void PublishImageWriteRange(in GuestSpan range)
+    {
+        if (!ImageDescription.IsValidRange(range))
+        {
+            return;
+        }
+
+        PublishImagesUnderFormattedWrite(range.Address, range.Size);
+        _bufferCache.MarkGpuImageWrite(range.Address, range.Size);
     }
 
     private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth)

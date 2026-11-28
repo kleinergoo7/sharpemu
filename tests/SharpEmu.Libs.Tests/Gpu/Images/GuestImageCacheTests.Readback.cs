@@ -923,7 +923,7 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
-    public void MarkGpuWritten_DepthAndStencilStayClean()
+    public void MarkGpuWritten_PublishesTheDepthRange()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -937,7 +937,9 @@ public sealed partial class GuestImageCacheTests
 
         harness.MarkGpuWritten(identifier);
         Assert.True(harness.Image(identifier).IsGpuModified);
-        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        // A depth write must publish its bytes like a color write; otherwise a guest read of the
+        // depth range sees stale memory. The stencil plane is published through its association.
+        Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
         Assert.False(harness.Cache.HasGpuDirtyBytes(stencilAddress, 4));
         harness.Shutdown();
     }
