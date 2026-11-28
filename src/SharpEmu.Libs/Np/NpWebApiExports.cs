@@ -26,7 +26,7 @@ public static class NpWebApiExports
     [SysAbiExport(
         Nid = "79M-JqvvGo0",
         ExportName = "sceNpWebApiCreateHandle",
-        Target = Generation.Gen4,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceNpWebApi")]
     public static int NpWebApiCreateHandle(CpuContext ctx)
     {

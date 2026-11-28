@@ -130,7 +130,8 @@ public sealed class NpManagerExportsTests
         Assert.Equal(unchecked((int)0x80550006), NpManagerExports.NpGetAccountIdA(ctx));
         Span<byte> accountId = stackalloc byte[8];
         Assert.True(memory.TryRead(accountIdAddress, accountId));
-        Assert.All(accountId.ToArray(), b => Assert.Equal(0xCC, b));
+        // Signed out zeroes the account id so no stale identity survives the failed query.
+        Assert.All(accountId.ToArray(), b => Assert.Equal(0, b));
 
         var onlineIdAddress = MemoryBase + 0x200;
         Assert.True(memory.TryWrite(onlineIdAddress, Enumerable.Repeat((byte)0xCC, 20).ToArray()));
