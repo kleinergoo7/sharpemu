@@ -397,9 +397,15 @@ public static partial class NpManagerExports
             : System.Text.Encoding.ASCII.GetString(bytes[..length]);
     }
 
-    private static int DispatchStateCallbacks(CpuContext ctx, string reason)
+    private static int DispatchStateCallbacks(CpuContext ctx, string reason) =>
+        DispatchStateCallbacks(ctx, GuestThreadExecution.Scheduler, reason);
+
+    // A test seam that pins the scheduler instead of reading the process-wide binding.
+    internal static int DispatchStateCallbacksForTest(CpuContext ctx, IGuestThreadScheduler scheduler, string reason) =>
+        DispatchStateCallbacks(ctx, scheduler, reason);
+
+    private static int DispatchStateCallbacks(CpuContext ctx, IGuestThreadScheduler? scheduler, string reason)
     {
-        var scheduler = GuestThreadExecution.Scheduler;
         if (scheduler is null)
         {
             // No guest thread pump exists to observe the transition, so drop
@@ -426,7 +432,8 @@ public static partial class NpManagerExports
                 $"from={reason} legacy={legacy is not null} a={callbacks.Length} toolkit={toolkit is not null}");
 
             var retryTransition = false;
-            if (legacy is { } classic)
+            var remaining = stateEvent;
+            if (legacy is { } classic && (remaining.Pending & NpStateCallbackState.DeliverLegacy) != 0)
             {
                 var delivered = scheduler.TryCallGuestFunction(
                     ctx,
@@ -445,29 +452,53 @@ public static partial class NpManagerExports
                     TraceNp($"state_callback_failed: {legacyError ?? "not delivered"}");
                     retryTransition = true;
                 }
-            }
-
-            foreach (var (callback, userData) in callbacks)
-            {
-                var delivered = scheduler.TryCallGuestFunction(
-                    ctx,
-                    callback,
-                    stateEvent.UserId,
-                    unchecked((ulong)stateEvent.State),
-                    userData,
-                    0,
-                    0,
-                    "np_state_callback_a",
-                    out _,
-                    out var callbackError);
-                if (!delivered || callbackError is not null)
+                else
                 {
-                    TraceNp($"state_callback_a_failed: {callbackError ?? "not delivered"}");
-                    retryTransition = true;
+                    remaining = remaining with
+                    {
+                        Pending = remaining.Pending & ~NpStateCallbackState.DeliverLegacy,
+                    };
                 }
             }
 
-            if (toolkit is { } toolkitCallback)
+            if ((remaining.Pending & NpStateCallbackState.DeliverCallbackA) != 0)
+            {
+                var anyCallbackFailed = false;
+                foreach (var (callback, userData) in callbacks)
+                {
+                    var delivered = scheduler.TryCallGuestFunction(
+                        ctx,
+                        callback,
+                        stateEvent.UserId,
+                        unchecked((ulong)stateEvent.State),
+                        userData,
+                        0,
+                        0,
+                        "np_state_callback_a",
+                        out _,
+                        out var callbackError);
+                    if (!delivered || callbackError is not null)
+                    {
+                        TraceNp($"state_callback_a_failed: {callbackError ?? "not delivered"}");
+                        anyCallbackFailed = true;
+                    }
+                }
+
+                if (anyCallbackFailed)
+                {
+                    retryTransition = true;
+                }
+                else
+                {
+                    remaining = remaining with
+                    {
+                        Pending = remaining.Pending & ~NpStateCallbackState.DeliverCallbackA,
+                    };
+                }
+            }
+
+            if (toolkit is { } toolkitCallback &&
+                (remaining.Pending & NpStateCallbackState.DeliverToolkit) != 0)
             {
                 var delivered = scheduler.TryCallGuestFunction(
                     ctx,
@@ -484,6 +515,13 @@ public static partial class NpManagerExports
                 {
                     TraceNp($"state_callback_toolkit_failed: {toolkitError ?? "not delivered"}");
                     retryTransition = true;
+                }
+                else
+                {
+                    remaining = remaining with
+                    {
+                        Pending = remaining.Pending & ~NpStateCallbackState.DeliverToolkit,
+                    };
                 }
             }
 
@@ -509,9 +547,10 @@ public static partial class NpManagerExports
 
             if (retryTransition)
             {
-                // Do not lose the transition because one guest callback faulted. Collect it so
-                // the retry happens on a later poll, not in this loop (which would spin).
-                retryAfterDispatch.Add(stateEvent);
+                // Do not lose the transition because one guest callback faulted. Collect the
+                // kinds still owed so the retry happens on a later poll (not in this loop,
+                // which would spin) and does not re-fire callbacks that already succeeded.
+                retryAfterDispatch.Add(remaining);
             }
         }
 

@@ -306,10 +306,50 @@ public sealed class NpStateCallbackTests
         }
     }
 
+    [Fact]
+    public void RetryAfterAFailedCallbackDoesNotRefireTheCallbacksThatSucceeded()
+    {
+        var ctx = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen4);
+        var scheduler = new RecordingScheduler();
+        var previous = GuestThreadExecution.Scheduler;
+        try
+        {
+            ctx[CpuRegister.Rdi] = 0x1000;
+            ctx[CpuRegister.Rsi] = 0x2000;
+            Assert.Equal(0, NpManagerExports.NpRegisterStateCallback(ctx));
+            ctx[CpuRegister.Rdi] = 0x3000;
+            ctx[CpuRegister.Rsi] = 0x4000;
+            Assert.True(NpManagerExports.NpRegisterStateCallbackA(ctx) > 0);
+
+            scheduler.FailWhen = entryPoint => entryPoint == 0x3000;
+            NpStateCallbackState.QueueState(0x1000_0000, NpStateCallbackState.StateSignedOut);
+            Assert.Equal(0, NpManagerExports.DispatchStateCallbacksForTest(ctx, scheduler, "test"));
+            Assert.Equal(2, scheduler.Calls.Count);
+
+            // Only the still-owed callback kind runs on the retry: the legacy callback that
+            // already succeeded must not observe the transition twice.
+            scheduler.Calls.Clear();
+            scheduler.FailWhen = null;
+            Assert.Equal(0, NpManagerExports.DispatchStateCallbacksForTest(ctx, scheduler, "test"));
+            var retried = Assert.Single(scheduler.Calls);
+            Assert.Equal(0x3000UL, retried.EntryPoint);
+
+            scheduler.Calls.Clear();
+            Assert.Equal(0, NpManagerExports.DispatchStateCallbacksForTest(ctx, scheduler, "test"));
+            Assert.Empty(scheduler.Calls);
+        }
+        finally
+        {
+            GuestThreadExecution.Scheduler = previous;
+            NpStateCallbackState.ResetForTests();
+        }
+    }
+
     private sealed class RecordingScheduler : IGuestThreadScheduler
     {
         public List<(ulong EntryPoint, ulong Arg0, ulong Arg1, ulong Arg2, ulong Arg3)> Calls { get; } = [];
         public bool FailCalls { get; set; }
+        public Func<ulong, bool>? FailWhen { get; set; }
         public bool SupportsGuestContextTransfer => false;
 
         public bool TryCallGuestFunction(CpuContext callerContext, ulong entryPoint, ulong firstArgument, ulong secondArgument,
@@ -324,9 +364,10 @@ public sealed class NpStateCallbackTests
             ulong thirdArgument, ulong stackAddress, ulong stackSize, string reason, out ulong returnValue, out string? error)
         {
             Calls.Add((entryPoint, firstArgument, secondArgument, thirdArgument, 0));
+            var fail = FailCalls || (FailWhen?.Invoke(entryPoint) ?? false);
             returnValue = 0;
-            error = null;
-            return true;
+            error = fail ? "guest callback faulted" : null;
+            return !fail;
         }
 
         public bool TryCallGuestFunction(CpuContext callerContext, ulong entryPoint, ulong firstArgument, ulong secondArgument,
@@ -334,9 +375,10 @@ public sealed class NpStateCallbackTests
             out ulong returnValue, out string? error)
         {
             Calls.Add((entryPoint, firstArgument, secondArgument, thirdArgument, fourthArgument));
+            var fail = FailCalls || (FailWhen?.Invoke(entryPoint) ?? false);
             returnValue = 0;
-            error = FailCalls ? "guest callback faulted" : null;
-            return !FailCalls;
+            error = fail ? "guest callback faulted" : null;
+            return !fail;
         }
 
         public void RegisterGuestThreadContext(ulong threadHandle, CpuContext context) => throw new NotSupportedException();
