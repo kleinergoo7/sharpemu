@@ -257,6 +257,7 @@ public static class GcnImageDescriptor
         var lastLevel = (words[3] >> 16) & 15;
         var tile = (words[3] >> 20) & 31;
         var microTiled = tile is 13 or 19;
+        var macroTiled = tile == 14;
         var type = words[3] >> 28;
         var pitch = ((words[4] >> 13) & 0x3FFF) + 1;
         var baseArray = words[5] & 0x1FFF;
@@ -271,7 +272,7 @@ public static class GcnImageDescriptor
             type is 9 or 13 && format == (uint)depth.Format &&
             widthMinusOne < depth.Width && heightMinusOne < depth.Height && lastArray < depth.Layers;
         var rowTexels = bytes == 0 ? 0 : 256 / bytes * BlockWidth(data);
-        var linearRepack = !colorTarget && !depthTarget && !microTiled && rowTexels != 0 &&
+        var linearRepack = !colorTarget && !depthTarget && !microTiled && !macroTiled && rowTexels != 0 &&
             pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels;
 
         string? failure = null;
@@ -279,16 +280,20 @@ public static class GcnImageDescriptor
             failure = $"unsupported-gcn-image-type:{type}";
         else if (format == uint.MaxValue || bytes == 0)
             failure = $"unmapped-gcn-format:{data}/{number}";
-        else if (!colorTarget && !depthTarget && (tile is not (8 or 13 or 19 or 31) || (microTiled && detiler is null)))
+        else if (!colorTarget && !depthTarget && (tile is not (8 or 13 or 14 or 19 or 31) || ((microTiled || macroTiled) && detiler is null)))
             failure = $"gcn-tiling-needs-detile:index-{tile}";
         else if (tile == 19 && type != VolumeImageType)
             failure = $"gcn-tile19-unsupported-shape:type={type}";
         else if (tile == 13 && (type is not (8 or 9 or 10 or 11 or 12 or 13) || (type is 8 or 12 && heightMinusOne != 0)))
             failure = $"gcn-tile13-unsupported-shape:type={type},height={heightMinusOne + 1},bytes={bytes}";
+        else if (macroTiled && !colorTarget && !depthTarget && type is not (9 or 11 or 13))
+            failure = $"gcn-tile14-unsupported-shape:type={type}";
+        else if (macroTiled && !colorTarget && !depthTarget && ((words[6] >> 24) & 1) != 0)
+            failure = "gcn-tile14-alt-tile-mode-unimplemented";
         else if ((baseLevel != 0 || lastLevel != 0) &&
-            (tile != 13 || type is not (8 or 9 or 11 or 12 or 13) || colorTarget || depthTarget || baseLevel > lastLevel))
+            (tile is not (13 or 14) || type is not (8 or 9 or 11 or 12 or 13) || colorTarget || depthTarget || baseLevel > lastLevel))
             failure = $"gcn-mip-layout-unimplemented:{baseLevel}-{lastLevel}";
-        else if (((words[3] >> 25) & 1) != 0 && (!microTiled || colorTarget || depthTarget))
+        else if (((words[3] >> 25) & 1) != 0 && (!(microTiled || macroTiled) || colorTarget || depthTarget))
             failure = "gcn-pow2-padding-unimplemented";
         else if (((words[3] >> 27) & 1) != 0)
             failure = "gcn-atc-unimplemented";
@@ -307,12 +312,12 @@ public static class GcnImageDescriptor
         var tileAsLinear = tile == 13 && widthMinusOne == 0 && heightMinusOne == 0 && lastLevel == 0 &&
             bytes <= 4 && BlockWidth(data) == 1;
         ulong? detiledAddress = null;
-        if (microTiled && !colorTarget && !tileAsLinear)
+        if ((microTiled || macroTiled) && !colorTarget && !tileAsLinear)
         {
             var slices = type == VolumeImageType ? (words[4] & 0x1FFF) + 1 : lastArray + 1;
             var sourceSlices = type == 11 ? ((words[4] & 0x1FFF) + 1) * 6
                 : type is 12 or 13 ? Math.Max((words[4] & 0x1FFF) + 1, slices) : slices;
-            if (((words[3] >> 25) & 1) != 0 && (type is 11 or 12 or 13 || tile == 19))
+            if (((words[3] >> 25) & 1) != 0 && (type is 11 or 12 or 13 || tile is 14 or 19))
                 sourceSlices = System.Numerics.BitOperations.RoundUpToPowerOf2(sourceSlices);
             if (!detiler!.TryDetile(words, widthMinusOne + 1, heightMinusOne + 1, pitch, slices, lastLevel + 1,
                     ((words[3] >> 25) & 1) != 0, (GuestPixelFormat)format,
@@ -331,7 +336,7 @@ public static class GcnImageDescriptor
                 InvalidateNormalizations(NormalizationInvalidation.Linear);
             }
         }
-        else if (tile != 13 && !colorTarget && !depthTarget)
+        else if (tile is not (13 or 14) && !colorTarget && !depthTarget)
         {
             if (LinearPitches.ContainsKey(addressBase))
             {
@@ -449,7 +454,7 @@ public static class GcnImageDescriptor
         var before = string.Join(" ", original.ToArray().Select(word => $"{word:X8}"));
         var after = string.Join(" ", result.Select(word => $"{word:X8}"));
         var tag = converted ? "TRACE" : "WARN";
-        var tileName = gcnTile switch { 8 => "linear-aligned", 13 => "thin-1d-microtiled", 31 => "linear-general", _ => "tiled-or-unknown" };
+        var tileName = gcnTile switch { 8 => "linear-aligned", 13 => "thin-1d-microtiled", 14 => "thin-2d-macrotiled", 31 => "linear-general", _ => "tiled-or-unknown" };
         var agcFormat = (result[1] >> 20) & 0x1FF;
         var agcFormatName = Enum.GetName((GuestPixelFormat)agcFormat) ?? "unknown";
         var agcWidth = (((result[1] >> 30) & 3) | ((result[2] & 0xFFF) << 2)) + 1;

@@ -739,6 +739,317 @@ public sealed class GcnShaderTests
         }
     }
 
+    // Thin2DThin (GCN tile 14, P8_32x32_16x16, one sample) address equation.
+    // This is a mirror of the documented algorithm, NOT an independent
+    // derivation: the byte-exact detile tests below only prove that the
+    // detiler agrees with this helper, so the hand-computed golden vectors
+    // immediately below are what anchor it to the documented rule.
+    // Low byte = 8x8 Morton element, bits 8..10 = pipe, bits 11..14 = bank,
+    // remaining bits = offset above the 256-byte pipe interleave. Tile split
+    // is not reached for one-sample thin modes at 1..16 bytes per element.
+    //
+    // EXTERNAL provenance (consulted outside this repository; these are not
+    // in-repo path:line references):
+    //   - shadPS4, src/video_core/host_shaders/tiling.comp:
+    //     ComputePipeFromCoord (P8_32x32_16x16), ComputeBankFromCoord (16 banks,
+    //     ARRAY_2D_TILED_THIN1 slice rotation), ComputeSurfaceAddrFromCoordMacroTiled.
+    //     https://github.com/shadps4-emu/shadPS4/blob/main/src/video_core/host_shaders/tiling.comp
+    //   - shadPS4, src/video_core/texture_cache/tile.h: macro-tile extent table
+    //     (tile 14 at 32bpp = 128x64) and IsMacroTiledMip.
+    //     https://github.com/shadps4-emu/shadPS4/blob/main/src/video_core/texture_cache/tile.h
+    //   - shadPS4, src/video_core/amdgpu/tiling.cpp / tiling.h: Thin2DThin uses
+    //     P8_32x32_16x16; bank height/count/aspect come from the macro-mode LUT.
+    //     https://github.com/shadps4-emu/shadPS4/blob/main/src/video_core/amdgpu/tiling.cpp
+    //   - AnyPS5, core/libs/prx/libSceAgcDriver/tests/TextureTiling.cpp:
+    //     referenceGcnAddress, which labels its macro equation addrlib-derived.
+    //     https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libSceAgcDriver/tests/TextureTiling.cpp
+    //   - AnyPS5, core/libs/prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp:
+    //     GcnLayerBankXor (slice-dependent bank XOR).
+    //     https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp
+    private static uint Thin2DThinAddress(uint pitch, uint height, uint x, uint y, uint slice, uint bytes)
+    {
+        uint[] bankHeights = [4, 2, 1, 1, 1];
+        uint[] bankCounts = [16, 16, 16, 16, 8];
+        uint[] aspects = [4, 2, 2, 2, 1];
+        var index = System.Numerics.BitOperations.Log2(bytes);
+        var bankHeight = bankHeights[index];
+        var banks = bankCounts[index];
+        var aspect = aspects[index];
+        var microBytes = 64u * bytes;
+        var macroPitch = 8u * 8u * aspect;
+        var macroHeight = 8u * bankHeight * banks / aspect;
+        var macroBytes = microBytes * (macroPitch / 8u) * (macroHeight / 8u) / (8u * banks);
+        var macroOffset = ((y / macroHeight) * (pitch / macroPitch) + x / macroPitch) * macroBytes;
+        var sliceBytes = (ulong)(pitch / macroPitch) * (height / macroHeight) * macroBytes;
+        var morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+            ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+        var total = sliceBytes * slice + macroOffset + (ulong)morton * bytes +
+            (ulong)((y / 8u) % bankHeight) * microBytes;
+        static uint Bit(uint value, int position) => (value >> position) & 1u;
+        var tx = x / 8u;
+        var ty = y / 8u;
+        var pipe = (Bit(tx, 0) ^ Bit(ty, 0) ^ Bit(tx, 1)) |
+            ((Bit(tx, 1) ^ Bit(ty, 1)) << 1) | ((Bit(tx, 2) ^ Bit(ty, 2)) << 2);
+        var bx = x / 64u;
+        var by = y / 8u / bankHeight;
+        var bank = banks == 16
+            ? (Bit(bx, 0) ^ Bit(by, 3)) |
+              ((Bit(bx, 1) ^ Bit(by, 2) ^ Bit(by, 3)) << 1) |
+              ((Bit(bx, 2) ^ Bit(by, 1)) << 2) |
+              ((Bit(bx, 3) ^ Bit(by, 0)) << 3)
+            : (Bit(bx, 0) ^ Bit(by, 2)) |
+              ((Bit(bx, 1) ^ Bit(by, 1) ^ Bit(by, 2)) << 1) |
+              ((Bit(bx, 2) ^ Bit(by, 0)) << 2);
+        bank ^= (banks / 2u - 1u) * slice;
+        bank &= banks - 1u;
+        var bankBits = System.Numerics.BitOperations.Log2(banks);
+        return (uint)((total & 0xFFu) | ((ulong)pipe << 8) | ((ulong)bank << 11) |
+            ((total >> 8) << (11 + bankBits)));
+    }
+
+    // Hand-computed golden vectors: derived by hand from the rule documented
+    // above, NEVER by running the detiler or the helper. Every step is written
+    // out so each value can be verified from this comment alone.
+    // For bytes=4 (shared by vectors 1-4): log2(4)=2 => bankHeight=1, banks=16,
+    //   aspect=2, microBytes=256, macroPitch=8*8*2=128,
+    //   macroHeight=8*1*16/2=64, macroBytes=256*(128/8)*(64/8)/(8*16)=256
+    //   (macro-tile index units; index 1 means one whole 128x64 macro tile).
+    // 1) pitch=128, height=128, (x,y)=(0,0), slice=0:
+    //    macroOffset=((0/64)*(128/128)+0/128)*256=0, morton(0,0)=0,
+    //    bank-row offset=(0/8)%1*256=0 => total=0*512+0+0+0=0;
+    //    tx=ty=0 => pipe=0; bx=by=0 => bank=0^(16/2-1)*0=0;
+    //    address=0|(0<<8)|(0<<11)|((0>>8)<<15)=0x0000.
+    // 2) pitch=256, height=64, (x,y)=(128,0), slice=0 (first texel of the
+    //    second macro tile in x): macroTilesPerRow=256/128=2,
+    //    macroOffset=(0*2+128/128)*256=256, morton(128,0)=0, total=256;
+    //    tx=128/8=16, ty=0 => pipe=(0^0^0, 0^0, 0^0)=0;
+    //    bx=128/64=2, by=0 => bank bit1=1, others 0 => bank=2^7*0=2;
+    //    address=0|(0<<8)|(2<<11)|((256>>8)<<15)=0x1000|0x8000=0x9000.
+    // 3) pitch=128, height=64, (x,y)=(0,0), slice=1 (two-layer surface):
+    //    sliceBytes=(128/128)*(64/64)*256=256, total=1*256+0+0+0=256;
+    //    pipe=0, base bank=0, slice rotation=(16/2-1)*1=7 => bank=7;
+    //    address=0|(0<<8)|(7<<11)|((256>>8)<<15)=0x3800|0x8000=0xB800.
+    // 4) same surface, slice=2: total=2*256=512, bank=0^7*2=14;
+    //    address=0|(0<<8)|(14<<11)|((512>>8)<<15)=0x7000|0x10000=0x17000.
+    // 5) pitch=256, height=128, (x,y)=(0,8), slice=0, bytes=1:
+    //    log2(1)=0 => bankHeight=4, banks=16, aspect=4, microBytes=64,
+    //    macroPitch=256, macroHeight=8*4*16/4=128,
+    //    macroBytes=64*(256/8)*(128/8)/128=256; macroOffset=0,
+    //    morton(0,8)=0, bank-row offset=(8/8)%4*64=64 => total=64;
+    //    tx=0, ty=1 => pipe=(0^1^0, 0^0, 0^0)=1;
+    //    bx=0, by=(8/8)/4=0 => bank=0;
+    //    address=(64&0xFF)|(1<<8)=0x40|0x100=0x140.
+    [Theory]
+    [InlineData(128u, 128u, 0u, 0u, 0u, 4u, 0x0000u)]
+    [InlineData(256u, 64u, 128u, 0u, 0u, 4u, 0x9000u)]
+    [InlineData(128u, 64u, 0u, 0u, 1u, 4u, 0xB800u)]
+    [InlineData(128u, 64u, 0u, 0u, 2u, 4u, 0x17000u)]
+    [InlineData(256u, 128u, 0u, 8u, 0u, 1u, 0x140u)]
+    public void GcnTile14MacroAddressGoldenVectors(uint pitch, uint height, uint x, uint y, uint slice,
+        uint bytes, uint expected)
+        => Assert.Equal(expected, Thin2DThinAddress(pitch, height, x, y, slice, bytes));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GcnTile14Macro2DDetilesEveryTexelByteExactly(bool pow2)
+    {
+        const uint width = 128, height = 128, pitch = 128;
+        const ulong source = 0x100000, scratch = 0x200000;
+        var memory = new TileImageMemory(source, 0x11000, scratch, 0x11000);
+        for (uint y = 0; y < height; y++)
+        for (uint x = 0; x < width; x++)
+        {
+            var address = Thin2DThinAddress(pitch, height, x, y, 0, 4);
+            BinaryPrimitives.WriteUInt32LittleEndian(memory.Source.AsSpan((int)address),
+                0x40000000u | (y << 8) | x);
+        }
+
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), (width - 1) | ((height - 1) << 14),
+            (9u << 28) | (14u << 20) | (pow2 ? 1u << 25 : 0) | 0xFAC,
+            (pitch - 1) << 13, 0, 0, 0,
+        ];
+        var frontend = new GcnShaderFrontend(memory, _ => scratch);
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBD100, "test-tile14-macro");
+        var translated = new TextureDescriptorWords(normalized);
+        Assert.Equal(scratch, translated.BaseAddress);
+        Assert.Equal(width, translated.Width + 1);
+        Assert.Equal(height, translated.Height + 1);
+        Assert.Equal(GuestTileMode.Linear, translated.TileMode);
+        Assert.Equal(GuestPixelFormat.Bits32Float, translated.Format);
+
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(normalized, shape, 0xBD100, 0);
+        var mip = sampled.Request.Description.MipLayout[0];
+        // MipLevelLayout.Pitch is a padded width in texels; the detiler uses the
+        // same texel pitch. Only BC tests divide by 4 to count 4x4 blocks.
+        var linearPitch = mip.Pitch;
+        for (uint y = 0; y < height; y++)
+        for (uint x = 0; x < width; x++)
+        {
+            var offset = mip.Offset + (y * linearPitch + x) * 4;
+            Assert.Equal(0x40000000u | (y << 8) | x,
+                BinaryPrimitives.ReadUInt32LittleEndian(memory.Scratch.AsSpan((int)offset)));
+        }
+    }
+
+    [Fact]
+    public void GcnTile14MipChainKeepsMacroAndSmallMicroLevelOffsets()
+    {
+        const uint width = 256, height = 256, pitch = 256, levels = 3;
+        const ulong source = 0x100000, scratch = 0x200000;
+        var memory = new TileImageMemory(source, 0x80000, scratch, 0x80000);
+        uint[] offsets = [0, 256u * 256u * 4u, 256u * 256u * 4u + 128u * 128u * 4u];
+        for (var level = 0; level < levels; level++)
+        {
+            var levelWidth = pitch >> level;
+            var levelHeight = height >> level;
+            for (uint y = 0; y < levelHeight; y++)
+            for (uint x = 0; x < levelWidth; x++)
+            {
+                uint address;
+                if (level < 2)
+                    address = Thin2DThinAddress(levelWidth, levelHeight, x, y, 0, 4);
+                else
+                {
+                    var morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+                        ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+                    address = (y / 8u * (levelWidth / 8u) + x / 8u) * 256u + morton * 4u;
+                }
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    memory.Source.AsSpan((int)(offsets[level] + address)),
+                    0x20000000u | ((uint)level << 16) | (x << 8) | y);
+            }
+        }
+
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), (width - 1) | ((height - 1) << 14),
+            (9u << 28) | (14u << 20) | (1u << 12) | ((levels - 1) << 16) | 0xFAC,
+            (pitch - 1) << 13, 0, 0, 0,
+        ];
+        var frontend = new GcnShaderFrontend(memory, _ => scratch);
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBD101, "test-tile14-mips");
+        var translated = new TextureDescriptorWords(normalized);
+        Assert.Equal(scratch, translated.BaseAddress);
+        Assert.Equal(1u, translated.BaseLevel);
+        Assert.Equal(levels - 1, translated.MaxMip);
+
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(normalized, shape, 0xBD101, 0);
+        Assert.Equal(levels, sampled.Request.Description.Resources.Levels);
+        for (var level = 0; level < levels; level++)
+        {
+            var mip = sampled.Request.Description.MipLayout[level];
+            var levelWidth = width >> level;
+            var levelHeight = height >> level;
+            var linearPitch = mip.Pitch; // Padded width in texels, not bytes or blocks.
+            for (uint y = 0; y < levelHeight; y++)
+            for (uint x = 0; x < levelWidth; x++)
+            {
+                var offset = mip.Offset + (y * linearPitch + x) * 4;
+                Assert.Equal(0x20000000u | ((uint)level << 16) | (x << 8) | y,
+                    BinaryPrimitives.ReadUInt32LittleEndian(memory.Scratch.AsSpan((int)offset)));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(3u)] // Includes the slice>=2 bank rotation (bank XOR 14 at (0,0)).
+    public void GcnTile14ArraySlicesRotateMacroTileBanks(uint layers)
+    {
+        const uint width = 128, height = 64, pitch = 128;
+        const ulong source = 0x100000, scratch = 0x200000;
+        // This descriptor is a type-13 2D array: W4[12:0] carries no slice
+        // count, so the backing array is exactly the depth declared in W5.
+        // Unlike the type-11 test above there is no six-slice allocation group;
+        // the detiler hashes only these declared slices.
+        var memory = new TileImageMemory(source, (int)(layers * width * height * 4), scratch, 0x20000);
+        for (uint layer = 0; layer < layers; layer++)
+        for (uint y = 0; y < height; y++)
+        for (uint x = 0; x < width; x++)
+        {
+            var address = Thin2DThinAddress(pitch, height, x, y, layer, 4);
+            BinaryPrimitives.WriteUInt32LittleEndian(memory.Source.AsSpan((int)address),
+                0x30000000u | (layer << 16) | (y << 8) | x);
+        }
+
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), (width - 1) | ((height - 1) << 14),
+            (13u << 28) | (14u << 20) | 0xFAC,
+            (pitch - 1) << 13, (layers - 1) << 13, 0, 0,
+        ];
+        // End-to-end anchor for hand-computed golden vector 4: texel (0,0) of
+        // slice 2 lives at literal guest offset 0x17000. Write this one marker
+        // directly, without going through Thin2DThinAddress, before detiling.
+        if (layers >= 3)
+            BinaryPrimitives.WriteUInt32LittleEndian(memory.Source.AsSpan(0x17000), 0xDEADBEEFu);
+        var frontend = new GcnShaderFrontend(memory, _ => scratch);
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBD102, "test-tile14-array");
+        var translated = new TextureDescriptorWords(normalized);
+        Assert.Equal(scratch, translated.BaseAddress);
+        Assert.Equal(layers - 1, translated.Depth);
+        Assert.Equal(GuestImageType.Color2DArray, translated.Type);
+
+        var shape = new ShaderImageShape(false, true, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(normalized, shape, 0xBD102, 0);
+        var mip = sampled.Request.Description.MipLayout[0];
+        var sliceStride = sampled.Request.Description.Data.Size / layers;
+        var linearPitch = mip.Pitch; // Padded width in texels, not bytes or blocks.
+        for (uint layer = 0; layer < layers; layer++)
+        for (uint y = 0; y < height; y++)
+        for (uint x = 0; x < width; x++)
+        {
+            if (layers >= 3 && layer == 2 && x == 0 && y == 0)
+                continue; // Checked below against the literal golden address.
+            var offset = layer * sliceStride + mip.Offset + (y * linearPitch + x) * 4;
+            Assert.Equal(0x30000000u | (layer << 16) | (y << 8) | x,
+                BinaryPrimitives.ReadUInt32LittleEndian(memory.Scratch.AsSpan((int)offset)));
+        }
+        if (layers >= 3)
+            Assert.Equal(0xDEADBEEFu, BinaryPrimitives.ReadUInt32LittleEndian(
+                memory.Scratch.AsSpan((int)(2 * sliceStride + mip.Offset))));
+    }
+
+    [Theory]
+    [InlineData(10u, 0u, 0u)] // Volume shape has no Thin2DThin layout.
+    [InlineData(8u, 0u, 0u)] // 1D shape has no Thin2DThin layout.
+    [InlineData(9u, 1u << 27, 0u)] // ATC remains rejected.
+    [InlineData(9u, 0u, 1u << 21)] // Compressed metadata remains rejected.
+    [InlineData(9u, 0u, 1u << 24)] // W6 alt tile mode is not modeled.
+    public void GcnTile14UnsupportedShapesAndMetadataStillFail(uint type, uint w3Extra, uint w6Extra)
+    {
+        const ulong source = 0x100000;
+        var memory = new TileImageMemory(source, 0x10000, 0x200000, 0x10000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), 127u | (127u << 14),
+            (type << 28) | (14u << 20) | w3Extra | 0xFAC,
+            127u << 13, 0, w6Extra, 0,
+        ];
+        Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBD103, "test-tile14-reject"));
+    }
+
+    [Fact]
+    public void GcnTile14RejectsPitchNarrowerThanWidth()
+    {
+        const ulong source = 0x100000;
+        var memory = new TileImageMemory(source, 0x10000, 0x200000, 0x10000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (4u << 20) | (7u << 26), 127u | (127u << 14),
+            (9u << 28) | (14u << 20) | 0xFAC,
+            63u << 13, 0, 0, 0, // PITCH=64 but WIDTH=128: invalid footprint.
+        ];
+        Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBD104, "test-tile14-footprint"));
+    }
+
     [Fact]
     public void ResourceMaterializationConvertsGcnImagesButPreservesNativeAgcImages()
     {
