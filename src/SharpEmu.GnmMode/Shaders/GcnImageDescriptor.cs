@@ -313,6 +313,19 @@ public static class GcnImageDescriptor
         var linearRepack = !colorTarget && !depthTarget && !microTiled && !macroTiled && rowTexels != 0 &&
             (tile == 0 || pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels);
 
+        // A mipmapped descriptor can carry the address of a bound attachment while reading
+        // levels the attachment never produced: GNM color targets are registered as a single
+        // level (the translated ATTRIB2 drops the guest MaxMip), and depth targets have no
+        // host mip chain at all. Read the whole guest chain through the detiler instead of
+        // presenting level zero's host image for every sampled level. The detiler synchronizes
+        // GPU-written bytes before reading them; a compressed or fast-cleared attachment does
+        // not keep its rendered image in guest bytes, so that case stays unsupported.
+        var mipmapped = baseLevel != 0 || lastLevel != 0;
+        var targetBytesAreCompressed = colorTarget &&
+            (target.Words.BaseAddress == 0 || target.Words.DccEnabled || target.Words.FastClear || target.Words.CmaskAddress != 0);
+        if (mipmapped && detiler is not null)
+            colorTarget = false;
+
         string? failure = null;
         if (type is < 8 or > 13)
             failure = $"unsupported-gcn-image-type:{type}";
@@ -350,6 +363,8 @@ public static class GcnImageDescriptor
             failure = $"gcn-invalid-array-range:{baseArray}-{lastArray}";
         else if (type is not (11 or 12 or 13) && (baseArray != 0 || lastArray != 0))
             failure = $"gcn-unexpected-array-range:{baseArray}-{lastArray}";
+        else if (mipmapped && targetBytesAreCompressed)
+            failure = "gcn-mip-target-compressed-unimplemented";
 
         if (failure is not null)
             return Trace(words, stage, shaderHash, source, failure, []);
