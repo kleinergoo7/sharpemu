@@ -30,6 +30,10 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
                 ? address : null);
         _imageDetiler = new GcnSampledImageDetiler(memory, _allocate, (address, size) =>
         {
+            var releaseContext = new CpuContext(memory, Generation.Gen4);
+            if (GnmVideoOutExports.TryReleaseTrackedShadow(releaseContext, address, size))
+                return true;
+            // Injected/test allocators may not be tracked; keep the previous path.
             var proxy = new CpuContext(memory, Generation.Gen4);
             proxy[CpuRegister.Rdi] = address;
             proxy[CpuRegister.Rsi] = size;
