@@ -271,6 +271,7 @@ internal sealed class GcnSampledImageDetiler(
         {
             if (_gpuShadows.TryGetValue(prepared, out var existing) && existing.Address == address && existing.Source.Buffer is not null)
             {
+                _gpuShadowLastUse[address] = Environment.TickCount64;
                 if (GnmGpuWrites.Buffers is not { } buffers)
                     return false;
                 return !buffers.ContentsChangedSince(prepared.Source, existing.Geometry.SourceBytes, existing.Source) ||
@@ -283,6 +284,7 @@ internal sealed class GcnSampledImageDetiler(
         var gpu = _gpuShadows.TryGetValue(key, out var gpuShadow) && gpuShadow.Address == address;
         if (gpu)
         {
+            _gpuShadowLastUse[address] = Environment.TickCount64;
             if (GnmGpuWrites.Buffers is not { } buffers || gpuShadow.Source.Buffer is not null &&
                 !buffers.ContentsChangedSince(key.Source, gpuShadow.Geometry.SourceBytes, gpuShadow.Source))
                 return true;

@@ -3036,26 +3036,38 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetDirectMemorySize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = GuestMemoryLayout.GuestDirectBytes;
+        ctx[CpuRegister.Rax] = GuestDirectLimit(ctx);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    // Only PS4 backward-compatibility exposes the PS4 hardware budget; native PS5 keeps
+    // the full allocator capacity.
+    private static ulong GuestDirectLimit(CpuContext ctx) =>
+        ctx.TargetGeneration == Generation.Gen4 ? GuestMemoryLayout.GuestDirectBytes : GuestMemoryLayout.DirectBytes;
 
     // Emulator-owned allocations may use the whole pool; guest exports stay inside the
     // reported hardware budget so internal memory can never fragment a guest request.
     internal static int AllocateDirectMemoryInternal(CpuContext ctx)
     {
+        var searchStartRaw = unchecked((long)ctx[CpuRegister.Rdi]);
+        var searchEndRaw = unchecked((long)ctx[CpuRegister.Rsi]);
         var length = ctx[CpuRegister.Rdx];
         var alignment = ctx[CpuRegister.Rcx];
         var memoryType = unchecked((int)ctx[CpuRegister.R8]);
         var outAddress = ctx[CpuRegister.R9];
         if (length == 0 || outAddress == 0 || alignment == 0)
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        var limit = GuestMemoryLayout.DirectBytes;
+        var searchStart = searchStartRaw < 0 ? 0 : Math.Min((ulong)searchStartRaw, limit);
+        var searchEnd = searchEndRaw <= 0 ? limit : Math.Min((ulong)searchEndRaw, limit);
+        if (searchStart >= searchEnd)
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         ulong aligned;
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.DirectBytes, length, alignment,
-                    memoryType, GuestMemoryLayout.DirectBytes, out aligned))
+            if (!TryAllocateDirectMemoryLocked(searchStart, searchEnd, length, alignment,
+                    memoryType, limit, out aligned))
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         }
         return ctx.TryWriteUInt64(outAddress, aligned)
@@ -3079,7 +3091,7 @@ public static partial class KernelMemoryCompatExports
         ulong totalAvailable;
         lock (_memoryGate)
         {
-            totalAvailable = _directAllocations.AvailableBelow(GuestMemoryLayout.GuestDirectBytes);
+            totalAvailable = _directAllocations.AvailableBelow(GuestDirectLimit(ctx));
         }
 
         if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
@@ -3105,7 +3117,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             var searchStart = (ulong)searchStartRaw;
-            var searchEnd = Math.Min((ulong)searchEndRaw, GuestMemoryLayout.GuestDirectBytes);
+            var searchEnd = Math.Min((ulong)searchEndRaw, GuestDirectLimit(ctx));
             if (searchStart >= searchEnd)
             {
                 return MemoryNoSpace;
@@ -3227,7 +3239,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var limit = GuestMemoryLayout.GuestDirectBytes;
+        var limit = GuestDirectLimit(ctx);
         ulong searchStart;
         ulong searchEnd;
 
@@ -3336,8 +3348,8 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.GuestDirectBytes, length,
-                    effectiveAlignment, memoryType, GuestMemoryLayout.GuestDirectBytes, out aligned))
+            if (!TryAllocateDirectMemoryLocked(0, GuestDirectLimit(ctx), length,
+                    effectiveAlignment, memoryType, GuestDirectLimit(ctx), out aligned))
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         }
 

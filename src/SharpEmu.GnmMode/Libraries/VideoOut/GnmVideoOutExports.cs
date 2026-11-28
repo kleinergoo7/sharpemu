@@ -157,7 +157,6 @@ public static class GnmVideoOutExports
                         _displayTargets[destination] = target;
                 }
             }
-            TrackedShadowOffsets.Clear();
         GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
         }
         var originalAttribute = context[CpuRegister.R8];
@@ -209,6 +208,8 @@ public static class GnmVideoOutExports
     // use the physical offset (the mapped address is not a valid direct-memory offset).
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, (ulong Offset, ulong Length)> TrackedShadowOffsets = new();
 
+    internal static bool IsTrackedShadow(ulong address) => TrackedShadowOffsets.ContainsKey(address);
+
     internal static bool TryReleaseTrackedShadow(CpuContext context, ulong address, ulong size)
     {
         if (!TrackedShadowOffsets.TryGetValue(address, out var tracked))
@@ -229,51 +230,51 @@ public static class GnmVideoOutExports
         var length = (size + 0x3FFFUL) & ~0x3FFFUL;
         var pointer = new SyntheticPointerMemory(context.Memory);
         var proxy = new CpuContext(pointer, context.TargetGeneration);
-        // Prefer the region above the reported guest budget.
-        proxy[CpuRegister.Rdi] = GuestMemoryLayout.GuestDirectBytes;
-        proxy[CpuRegister.Rsi] = GuestMemoryLayout.DirectBytes;
-        proxy[CpuRegister.Rdx] = length;
-        proxy[CpuRegister.Rcx] = 0x10000;
-        proxy[CpuRegister.R8] = 0;
-        proxy[CpuRegister.R9] = SyntheticPointerAddress;
         address = 0;
-        var allocated = KernelMemoryCompatExports.AllocateDirectMemoryInternal(proxy);
-        if (allocated != 0)
+        // Prefer the band above the guest-visible budget; retry from the base when the
+        // host direct view does not cover that band (small backing spaces, test hosts).
+        foreach (var (searchStart, searchEnd) in new[]
+                 {
+                     (GuestMemoryLayout.GuestDirectBytes, GuestMemoryLayout.DirectBytes),
+                     (0UL, GuestMemoryLayout.DirectBytes),
+                 })
         {
-            // Fall back to the main allocator when the full-range request is refused.
+            if (searchStart >= searchEnd)
+                continue;
             pointer.Value = 0;
-            proxy[CpuRegister.Rdi] = length;
-            proxy[CpuRegister.Rsi] = 0x10000;
-            proxy[CpuRegister.Rdx] = 0;
-            proxy[CpuRegister.Rcx] = SyntheticPointerAddress;
-            allocated = KernelMemoryCompatExports.KernelAllocateMainDirectMemory(proxy);
-        }
-        if (allocated != 0)
-        {
-            Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct allocation failed: result=0x{allocated:X8} size=0x{length:X}.");
-            return false;
+            proxy[CpuRegister.Rdi] = searchStart;
+            proxy[CpuRegister.Rsi] = searchEnd;
+            proxy[CpuRegister.Rdx] = length;
+            proxy[CpuRegister.Rcx] = 0x10000;
+            proxy[CpuRegister.R8] = 0;
+            proxy[CpuRegister.R9] = SyntheticPointerAddress;
+            var allocated = KernelMemoryCompatExports.AllocateDirectMemoryInternal(proxy);
+            if (allocated != 0)
+                continue;
+
+            var offset = pointer.Value;
+            pointer.Value = 0;
+            proxy[CpuRegister.Rdi] = SyntheticPointerAddress;
+            proxy[CpuRegister.Rsi] = length;
+            proxy[CpuRegister.Rdx] = 0x33; // CPU and GPU read/write.
+            proxy[CpuRegister.Rcx] = 0;
+            proxy[CpuRegister.R8] = offset;
+            proxy[CpuRegister.R9] = 0x10000;
+            var mapped = KernelMemoryCompatExports.KernelMapDirectMemory(proxy);
+            if (mapped == 0 && pointer.Value != 0)
+            {
+                address = pointer.Value;
+                TrackedShadowOffsets[address] = (offset, length);
+                return true;
+            }
+
+            Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct mapping failed: result=0x{mapped:X8} offset=0x{offset:X} size=0x{length:X}.");
+            proxy[CpuRegister.Rdi] = offset;
+            proxy[CpuRegister.Rsi] = length;
+            _ = KernelMemoryCompatExports.KernelCheckedReleaseDirectMemory(proxy);
         }
 
-        var offset = pointer.Value;
-        pointer.Value = 0;
-        proxy[CpuRegister.Rdi] = SyntheticPointerAddress;
-        proxy[CpuRegister.Rsi] = length;
-        proxy[CpuRegister.Rdx] = 0x33; // CPU and GPU read/write.
-        proxy[CpuRegister.Rcx] = 0;
-        proxy[CpuRegister.R8] = offset;
-        proxy[CpuRegister.R9] = 0x10000;
-        var mapped = KernelMemoryCompatExports.KernelMapDirectMemory(proxy);
-        if (mapped == 0 && pointer.Value != 0)
-        {
-            address = pointer.Value;
-            TrackedShadowOffsets[address] = (offset, length);
-            return true;
-        }
-
-        Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct mapping failed: result=0x{mapped:X8} offset=0x{offset:X} size=0x{length:X}.");
-        proxy[CpuRegister.Rdi] = offset;
-        proxy[CpuRegister.Rsi] = length;
-        _ = KernelMemoryCompatExports.KernelReleaseDirectMemory(proxy);
+        Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct allocation failed: size=0x{length:X}.");
         return false;
     }
 
