@@ -22,15 +22,7 @@ public static class NpStateCallbackExports
         // so an unknown id reports NOT_REGISTERED instead of succeeding.
         var id = unchecked((int)ctx[CpuRegister.Rdi]);
         var result = NpStateCallbackState.UnregisterA(id);
-        if (result != 0)
-        {
-            // No CallbackA entry matched: fall back to the legacy single-slot
-            // registration, which carries no id. It is still cleared so that
-            // shutdown teardown takes effect, but the unknown handle is
-            // reported to the guest.
-            NpStateCallbackState.UnregisterLegacy();
-        }
-
+        // An unknown id must not touch the unrelated legacy slot.
         return ctx.SetReturn(result);
     }
 }

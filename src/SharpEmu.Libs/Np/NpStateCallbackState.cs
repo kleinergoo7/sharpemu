@@ -189,4 +189,20 @@ internal static class NpStateCallbackState
             return true;
         }
     }
+
+    // A relaunch in the same process must not dispatch a previous run's queued events
+    // or callback pointers into the new image.
+    internal static void ResetRuntimeState()
+    {
+        lock (Gate)
+        {
+            Pending.Clear();
+            CallbackA.Clear();
+            _legacy = null;
+            _toolkit = null;
+            _reachability = null;
+            _nextCallbackId = 0;
+            _reachabilityReported = false;
+        }
+    }
 }

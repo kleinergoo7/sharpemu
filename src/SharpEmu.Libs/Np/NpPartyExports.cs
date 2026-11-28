@@ -62,13 +62,12 @@ public static class NpPartyExports
         LibraryName = "libSceNpParty")]
     public static int NpPartyInitialize(CpuContext ctx)
     {
-        if (Volatile.Read(ref _initialized) != 0)
+        if (Interlocked.CompareExchange(ref _initialized, 1, 0) != 0)
         {
             TraceParty("initialize rejected: already initialized");
             return ctx.SetReturn(NpPartyErrorAlreadyInitialized);
         }
 
-        Volatile.Write(ref _initialized, 1);
         TraceParty("initialize");
         return ctx.SetReturn(0);
     }

@@ -200,6 +200,8 @@ public static class GameServiceStubs
         }
     }
 
+    internal static void ResetRuntimeState() => ResetServiceLifetimeForTests();
+
     internal static void ResetServiceLifetimeForTests()
     {
         lock (ServiceLifetimeGate)
