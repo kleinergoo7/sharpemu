@@ -27,6 +27,10 @@ internal static unsafe partial class VulkanVideoPresenter
         internal GpuWorkerRelay Relay => _relay;
         private readonly SubmissionContext _submissionContext = new();
         internal SubmissionScheduler _scheduler = null!;
+
+        // Admission is published before scheduler initialization; loss checks must also be safe in that window.
+        public bool DeviceLost => Volatile.Read(ref _deviceLost) || Volatile.Read(ref _scheduler)?.DeviceLost == true;
+
         internal VulkanCommandProfile? _gpuCommandProfile;
         internal VulkanOcclusionQueries? _occlusionQueries;
         internal bool _supportsPreciseOcclusion;
@@ -172,7 +176,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // The failed GPU drain cannot be completed. Dispose the caches and device
                     // without waiting for the lost timeline; scheduler shutdown still runs below.
-                    _deviceLost = true;
+                    Volatile.Write(ref _deviceLost, true);
                     Console.Error.WriteLine($"[LOADER][WARN] Skipping GPU drains during device-loss shutdown: {exception.Message}");
                 }
                 finally

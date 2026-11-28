@@ -31,6 +31,7 @@ public sealed class CommandStreamQueue
     public const int ComputeQueueCount = 56;
     public const int QueueCount = 1 + ComputeQueueCount;
     public const int AllBlockedRetryMilliseconds = 100;
+    private const int DeviceLossDropDiagnosticIntervalMilliseconds = 5_000;
     // One boundary may run ahead; explicit zero keeps the synchronous diagnostic mode.
     public static readonly int DefaultBoundariesInFlight =
         Environment.GetEnvironmentVariable("SHARPEMU_SUSPEND_POINTS_IN_FLIGHT") == "0" ? 0 : 1;
@@ -51,6 +52,7 @@ public sealed class CommandStreamQueue
     private bool _graphicsDone;
     private ulong _submitId;
     private ulong _lastCompletedGpuTick;
+    private long _lastDeviceLossDropDiagnosticTicks;
     private int _doneCount;
     private int _pendingBoundaries;
     private IdleOutcome _outcome = IdleOutcome.Completed;
@@ -174,8 +176,10 @@ public sealed class CommandStreamQueue
             {
                 ResetInterpreter = _graphicsDone,
             };
-            _graphicsDone = false;
-            EnqueueLocked(submission);
+            if (EnqueueLocked(submission))
+            {
+                _graphicsDone = false;
+            }
         }
     }
 
@@ -208,18 +212,26 @@ public sealed class CommandStreamQueue
                 return false;
             }
 
-            EnqueueLocked(new CommandSubmission(CommandSubmissionKind.FlipPreparation, 0, 0, 0, 0, null)
+            return EnqueueLocked(new CommandSubmission(CommandSubmissionKind.FlipPreparation, 0, 0, 0, 0, null)
             {
                 FlipHandle = handle,
                 FlipIndex = index,
                 FlipRequestId = requestId,
             });
-            return true;
         }
     }
 
-    private void EnqueueLocked(CommandSubmission submission)
+    private bool EnqueueLocked(CommandSubmission submission)
     {
+        // Check loss under the queue gate, alongside admission state, so a concurrent stop
+        // cannot turn known device loss into Fatal.
+        if (_host.DeviceLost)
+        {
+            submission.ReleaseCommandBytes();
+            ReportDeviceLossDropLocked(submission);
+            return false;
+        }
+
         if (!_accepting)
         {
             if (_outcome != IdleOutcome.Failed)
@@ -237,6 +249,30 @@ public sealed class CommandStreamQueue
             SubmissionFlowProfile.Record(SubmissionFlowProfile.EventKind.Enqueued, submission.QueueId,
                 submission.SubmissionId, submission.Address, submission.DwordCount, _submissionCount);
         Monitor.PulseAll(_gate);
+        return true;
+    }
+
+    private void ReportDeviceLossDropLocked(CommandSubmission submission)
+    {
+        var now = Environment.TickCount64;
+        if (_lastDeviceLossDropDiagnosticTicks != 0 &&
+            now - _lastDeviceLossDropDiagnosticTicks < DeviceLossDropDiagnosticIntervalMilliseconds)
+        {
+            return;
+        }
+
+        _lastDeviceLossDropDiagnosticTicks = now;
+        try
+        {
+            Console.Error.WriteLine(
+                $"[GPU][ERROR] Dropping command stream submission after device loss: kind={submission.Kind} " +
+                $"queue={submission.QueueId} address=0x{submission.Address:X16} submission={submission.SubmissionId} " +
+                $"pending={_submissionCount} outcome={_outcome}.");
+        }
+        catch (Exception)
+        {
+            // An output failure must not make a known-loss drop fatal or replace its outcome.
+        }
     }
 
     public bool TryEnqueueControlBarrier(Action work, Action cancel)
@@ -289,11 +325,13 @@ public sealed class CommandStreamQueue
                 return _outcome;
             }
 
-            _pendingBoundaries++;
-            EnqueueLocked(new CommandSubmission(CommandSubmissionKind.FrameBoundary, 0, 0, 0, 0, null));
-            while (_outcome == IdleOutcome.Completed && _pendingBoundaries > _boundariesInFlight)
+            if (EnqueueLocked(new CommandSubmission(CommandSubmissionKind.FrameBoundary, 0, 0, 0, 0, null)))
             {
-                Monitor.Wait(_gate);
+                _pendingBoundaries++;
+                while (_outcome == IdleOutcome.Completed && _pendingBoundaries > _boundariesInFlight)
+                {
+                    Monitor.Wait(_gate);
+                }
             }
 
             return _outcome;
@@ -585,6 +623,10 @@ public sealed class CommandStreamQueue
                 // An output failure must not prevent queue failure or replace the original exception.
             }
 
+            // The in-flight submission was removed from its queue before the slice, so Fail's
+            // DropAllLocked cannot see it; release its pooled bytes here. Completion.Consumed()
+            // stays uncalled: the commands never executed, so a compute ring must not advance.
+            submission!.ReleaseCommandBytes();
             Fail();
             throw;
         }
@@ -793,6 +835,9 @@ public sealed class CommandStreamQueue
                     _submissionCount -= queue.Count;
                     foreach (var dropped in queue)
                     {
+                        // Cancelled work never runs. Release pooled command bytes, but do not
+                        // call Completion.Consumed(): a compute ring's read pointer must stay put.
+                        dropped.ReleaseCommandBytes();
                         if (dropped.Kind == CommandSubmissionKind.FrameBoundary)
                         {
                             _pendingBoundaries--;
@@ -808,7 +853,7 @@ public sealed class CommandStreamQueue
         }
     }
 
-    // Drops every submission without stopping admission; the presenter uses it after device loss.
+    // Drops every queued submission; the presenter uses it after device loss. EnqueueLocked rejects new loss-time work.
     public void DiscardAll()
     {
         Action[] cancellations;
@@ -994,6 +1039,17 @@ public sealed class CommandStreamQueue
     {
         foreach (var queue in _queues)
         {
+            foreach (var dropped in queue)
+            {
+                // Terminal drops must return pooled command bytes. ReleaseCommandBytes is
+                // idempotent, so a submission already released on an earlier path is safe.
+                // Completion.Consumed is deliberately not invoked: it is the guest-visible
+                // signal that the commands executed (a compute ring read pointer advance),
+                // and loss/cancel drops never execute their commands. Success releases it
+                // in RunSlice, so there is no double-release there either.
+                dropped.ReleaseCommandBytes();
+            }
+
             queue.Clear();
         }
 

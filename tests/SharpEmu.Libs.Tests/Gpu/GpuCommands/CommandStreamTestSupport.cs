@@ -27,6 +27,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public ICpuMemory Memory => GuestMemory;
 
+    public bool DeviceLost { get; set; }
+
+    public List<string> FatalMessages { get; } = [];
+
     public Func<int, ulong>? ReadOcclusionSamples { get; set; }
 
     public SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ComputeTickets { get; set; }
@@ -279,7 +283,11 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public void OnQueueReset(int queueId) => Calls.Add($"queue_reset {queueId}");
 
-    public Exception Fatal(string message) => new CommandStreamFatalException(message);
+    public Exception Fatal(string message)
+    {
+        FatalMessages.Add(message);
+        return new CommandStreamFatalException(message);
+    }
 
     public uint ReadDword(ulong address)
     {
