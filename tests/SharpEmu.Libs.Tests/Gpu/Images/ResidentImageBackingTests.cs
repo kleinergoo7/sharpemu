@@ -13,7 +13,7 @@ public sealed class ResidentImageBackingTests
     private const ulong Base = 0x9A_0000_0000UL;
     private const int Page = 0x1000;
 
-    // Pages [0, backed) from the start of the range are mapped; the rest is not.
+    // Pages listed in runs from the start of the range are mapped; the rest is not.
     private sealed class PrefixBacking(ulong start, params (int FirstPage, int PageCount)[] runs) : IGuestBackedSpace
     {
         public bool FailReads { get; init; }
@@ -110,27 +110,26 @@ public sealed class ResidentImageBackingTests
     }
 
     [Fact]
-    public void ZeroIfUnbackedClearsARangeWithNoBackedByte()
+    public void AFullyUnbackedUploadIsZeroFilled()
     {
         var backing = new PrefixBacking(Base);
         var bytes = new byte[2 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
-        Assert.True(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
         Assert.All(bytes, value => Assert.Equal(0, value));
     }
 
     [Fact]
-    public void ZeroIfUnbackedRefusesAnUnbackedHeadWithABackedTail()
+    public void AnUnbackedHeadIsZeroedAndTheBackedTailIsCopied()
     {
-        // A backed tail holds real bytes, so the range must fall through to
-        // the fatal read instead of being silently cleared.
-        var backing = new PrefixBacking(Base, (1, 1));
+        var backing = new PrefixBacking(Base, (1, 2));
         var bytes = new byte[2 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
-        Assert.False(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
-        Assert.All(bytes, value => Assert.Equal(0xFF, value));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
+        Assert.All(bytes.AsSpan(0, Page).ToArray(), value => Assert.Equal(0, value));
+        Assert.All(bytes.AsSpan(Page).ToArray(), value => Assert.Equal(0xAB, value));
     }
 
     [Fact]
@@ -140,35 +139,43 @@ public sealed class ResidentImageBackingTests
         var bytes = new byte[4 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
-        Assert.True(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
 
         Assert.All(bytes.AsSpan(0, 2 * Page).ToArray(), value => Assert.Equal(0xAB, value));
         Assert.All(bytes.AsSpan(2 * Page).ToArray(), value => Assert.Equal(0, value));
     }
 
     [Fact]
-    public void ThePrefixFallbackStillRefusesABackedTailAfterAnUnbackedHead()
+    public void AnImageUploadZeroFillsEveryHoleAndCopiesEveryBackedPage()
     {
-        var backing = new PrefixBacking(Base, (1, 2));
-        var bytes = new byte[3 * Page];
+        var backing = new PrefixBacking(Base, (0, 1), (2, 1));
+        var bytes = new byte[4 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
-        Assert.False(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
-        Assert.All(bytes, value => Assert.Equal(0xFF, value));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
+
+        Assert.All(bytes.AsSpan(0, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(bytes.AsSpan(Page, Page).ToArray(), value => Assert.Equal(0, value));
+        Assert.All(bytes.AsSpan(2 * Page, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(bytes.AsSpan(3 * Page).ToArray(), value => Assert.Equal(0, value));
     }
 
     [Fact]
-    public void ThePrefixFallbackStillRefusesABackedPageAfterAHole()
+    public void ABackedHeadMidHoleLaterBackedAndUnbackedTailUploadZerosEveryHole()
     {
+        // The shape that used to abort: first byte backed, last byte unbacked, with a
+        // backed page after a hole in between.
         var backing = new PrefixBacking(Base, (0, 1), (2, 1));
-        var bytes = new byte[3 * Page];
+        var bytes = new byte[5 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
-        Assert.False(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
-        // The head was copied and the hole was cleared, but the backed page
-        // after the hole still fails the upload instead of being discarded.
-        Assert.Contains(bytes, value => value == 0xAB);
-        Assert.Contains(bytes, value => value == 0);
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
+
+        Assert.All(bytes.AsSpan(0, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(bytes.AsSpan(Page, Page).ToArray(), value => Assert.Equal(0, value));
+        Assert.All(bytes.AsSpan(2 * Page, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(bytes.AsSpan(3 * Page).ToArray(), value => Assert.Equal(0, value));
+        Assert.All(bytes.AsSpan(4 * Page).ToArray(), value => Assert.Equal(0, value));
     }
 
     [Fact]
@@ -177,25 +184,25 @@ public sealed class ResidentImageBackingTests
         var backing = new PrefixBacking(Base, (0, 3));
         var bytes = new byte[3 * Page];
 
-        Assert.True(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
         Assert.All(bytes, value => Assert.Equal(0xAB, value));
     }
 
     [Fact]
-    public void ThePrefixFallbackZeroesOnlyTheUnbackedPartOfPartialPages()
+    public void TheUploadZeroesOnlyTheUnbackedPartOfPartialPages()
     {
         var backing = new PrefixBacking(Base, (0, 2));
 
         var fromMidPage = new byte[2 * Page];
         Array.Fill(fromMidPage, (byte)0xFF);
-        Assert.True(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base + 0x800, fromMidPage));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base + 0x800, fromMidPage));
         Assert.All(fromMidPage.AsSpan(0, 2 * Page - 0x800).ToArray(), value => Assert.Equal(0xAB, value));
         Assert.All(fromMidPage.AsSpan(2 * Page - 0x800).ToArray(), value => Assert.Equal(0, value));
 
         var toMidPage = new byte[Page + 0x400];
         Array.Fill(toMidPage, (byte)0xFF);
         var onePage = new PrefixBacking(Base, (0, 1));
-        Assert.True(ResidentImageBacking.TryReadOrZeroIfUnbacked(onePage, Base, toMidPage));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(onePage, Base, toMidPage));
         Assert.All(toMidPage.AsSpan(0, Page).ToArray(), value => Assert.Equal(0xAB, value));
         Assert.All(toMidPage.AsSpan(Page).ToArray(), value => Assert.Equal(0, value));
     }
@@ -203,13 +210,30 @@ public sealed class ResidentImageBackingTests
     [Fact]
     public void AnUnreadableBackedPageIsRejectedInsteadOfZeroed()
     {
-        var backing = new PrefixBacking(Base, (0, 1), (1, 1)) { FailReads = true };
-        var bytes = new byte[2 * Page];
+        var backing = new PrefixBacking(Base, (0, 1), (2, 1)) { FailReads = true };
+        var bytes = new byte[3 * Page];
         Array.Fill(bytes, (byte)0xFF);
 
         Assert.False(ResidentImageBacking.TryReadResidentPrefix(backing, Base, bytes));
-        Assert.False(ResidentImageBacking.TryReadOrZeroIfUnbacked(backing, Base, bytes));
+        Assert.False(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, bytes));
         Assert.All(bytes, value => Assert.Equal(0xFF, value));
+    }
+
+    [Fact]
+    public void FullRangeTryReadKeepsItsEnvControlledHoleBehavior()
+    {
+        var backing = new PrefixBacking(Base, (0, 1), (2, 1));
+        var strictBytes = new byte[4 * Page];
+        var uploadBytes = new byte[4 * Page];
+        Array.Fill(uploadBytes, (byte)0xFF);
+
+        var holesOptIn = Environment.GetEnvironmentVariable("SHARPEMU_IMAGE_BACKING_HOLES") == "1";
+        Assert.Equal(holesOptIn, ResidentImageBacking.TryRead(backing, Base, strictBytes));
+        Assert.True(ResidentImageBacking.TryReadOrZeroHoles(backing, Base, uploadBytes));
+        Assert.All(uploadBytes.AsSpan(0, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(uploadBytes.AsSpan(Page, Page).ToArray(), value => Assert.Equal(0, value));
+        Assert.All(uploadBytes.AsSpan(2 * Page, Page).ToArray(), value => Assert.Equal(0xAB, value));
+        Assert.All(uploadBytes.AsSpan(3 * Page).ToArray(), value => Assert.Equal(0, value));
     }
 
     [Fact]
