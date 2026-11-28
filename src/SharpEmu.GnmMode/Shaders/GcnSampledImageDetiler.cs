@@ -59,6 +59,10 @@ internal sealed class GcnSampledImageDetiler(
     // Shadow addresses a caller is using right now. Reclaim must not release them: the GPU
     // detile writes into the destination outside _gate, and a 1 s idle timer is not a fence.
     private readonly HashSet<ulong> _inFlight = new();
+    // Every address ever handed out as detile scratch. A normalized descriptor can still
+    // name one after reclaim released it; the source address is then re-resolved instead
+    // of binding unbacked memory.
+    private readonly ConcurrentDictionary<ulong, byte> _knownShadowAddresses = new();
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
         bool Pow2, GuestPixelFormat Format, bool Thick, bool Macro);
@@ -133,6 +137,7 @@ internal sealed class GcnSampledImageDetiler(
             _reservations[address] = (size, Environment.TickCount64);
             _preparedKeys[address] = key;
             _preparedShadows[key] = destination = address;
+            _knownShadowAddresses.TryAdd(address, 0);
             return true;
         }
     }
@@ -274,6 +279,14 @@ internal sealed class GcnSampledImageDetiler(
         if (words.Length < 2)
             return true;
         var address = ((ulong)words[0] | ((ulong)words[1] & 63) << 32) << 8;
+        if (!_reservations.ContainsKey(address) && _knownShadowAddresses.ContainsKey(address))
+        {
+            // This descriptor was normalized to scratch that reclaim has since released.
+            // Re-normalize from the source rather than bind unbacked memory.
+            GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.DetileMoved);
+            return false;
+        }
+
         if (_preparedKeys.TryGetValue(address, out var prepared))
         {
             if (_gpuShadows.TryGetValue(prepared, out var existing) && existing.Address == address && existing.Source.Buffer is not null)
@@ -716,7 +729,7 @@ internal sealed class GcnSampledImageDetiler(
                 return true;
             }
             var allocationSize = (destBytes + 0x3FFFUL) & ~0x3FFFUL;
-            if (preparedAddress != 0)
+            if (preparedAddress != 0 && _reservations.ContainsKey(preparedAddress))
                 shadow = new Shadow(preparedAddress, sample, content, epoch, epoch, 1);
             else if (hasShadow && _reservations.TryGetValue(shadow.Address, out var current) &&
                 current.Size == allocationSize)
@@ -766,9 +779,9 @@ internal sealed class GcnSampledImageDetiler(
         ulong address;
         lock (_gate)
         {
-            if (preparedAddress != 0)
+            if (preparedAddress != 0 && _reservations.ContainsKey(preparedAddress))
                 address = preparedAddress;
-            else if (_gpuShadows.TryGetValue(key, out var shadow))
+            else if (_gpuShadows.TryGetValue(key, out var shadow) && _reservations.ContainsKey(shadow.Address))
                 address = shadow.Address;
             else
             {
@@ -782,6 +795,7 @@ internal sealed class GcnSampledImageDetiler(
                 _reservedBytes += allocationSize;
                 _shadowKeys[address] = key;
                 _reservations[address] = (allocationSize, Environment.TickCount64);
+                _knownShadowAddresses.TryAdd(address, 0);
             }
             _gpuShadows[key] = new GpuShadow(address, geometry, default);
             _gpuShadowLastUse[address] = Environment.TickCount64;
