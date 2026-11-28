@@ -20,6 +20,8 @@ using SharpEmu.Libs.Fiber;
 using SharpEmu.Libs.SystemService;
 using SharpEmu.Libs.Network;
 using SharpEmu.Libs.Np;
+using SharpEmu.Libs.Stubs;
+using SharpEmu.Libs.UserService;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
@@ -211,6 +213,10 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         AppContentExports.ResetRuntimeState();
         NpUniversalDataSystemExports.ResetRuntimeState();
         NpWebApiExports.ResetRuntimeState();
+        NpStateCallbackState.ResetRuntimeState();
+        NpPartyExports.ResetRuntimeState();
+        UserServiceExports.ResetRuntimeState();
+        GameServiceStubs.ResetRuntimeState();
         KernelModuleRegistry.Reset();
         var image = LoadImage(normalizedEbootPath, _executableRelativePath is null ? null : app0Root);
         VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,

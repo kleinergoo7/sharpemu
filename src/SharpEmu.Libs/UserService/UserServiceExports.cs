@@ -12,6 +12,8 @@ namespace SharpEmu.Libs.UserService;
 
 public static class UserServiceExports
 {
+    internal static void ResetRuntimeState() => LoginObservers.Clear();
+
     private const int OrbisUserServiceErrorInvalidArgument = unchecked((int)0x80960005);
     private const int OrbisUserServiceErrorNoEvent = unchecked((int)0x80960007);
     private const int OrbisUserServiceErrorInvalidParameter = unchecked((int)0x80960009);
