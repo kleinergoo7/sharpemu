@@ -50,8 +50,13 @@ internal static class MemoryDiagnostics
             device.ReadLocalBudget(), device.DxgiBudget?.Read() ?? default);
         var rss = ReadRss();
         var managedHeap = GC.GetTotalMemory(forceFullCollection: false);
+        var genInfo = GC.GetGCMemoryInfo().GenerationInfo;
+        ulong gen0 = genInfo.Length > 0 ? (ulong)genInfo[0].SizeAfterBytes : 0;
+        ulong gen1 = genInfo.Length > 1 ? (ulong)genInfo[1].SizeAfterBytes : 0;
+        ulong gen2 = genInfo.Length > 2 ? (ulong)genInfo[2].SizeAfterBytes : 0;
+        ulong gen2Frag = genInfo.Length > 2 ? (ulong)genInfo[2].FragmentationAfterBytes : 0;
         Console.Error.WriteLine(
-            $"[GPU][MEM] rss_bytes={rss} managed_heap_bytes={managedHeap} " +
+            $"[GPU][MEM] rss_bytes={rss} managed_heap_bytes={managedHeap} gen0_bytes={gen0} gen1_bytes={gen1} gen2_bytes={gen2} gen2_frag_bytes={gen2Frag} " +
             $"guest_buffer_bytes={snapshot.BufferBytes} guest_image_bytes={snapshot.ImageBytes} " +
             $"live_device_allocations={snapshot.LiveDeviceAllocations} " +
             $"peak_device_allocations={snapshot.PeakDeviceAllocations} " +
