@@ -128,22 +128,26 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void ImageUploadFailureIdentifiesAHoleBetweenBackedEndpoints()
+    public void ImageUploadZeroFillsAHoleBetweenBackedEndpoints()
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
-        using var fatal = new FatalScope();
         var (address, granule, _) = harness.MapBackedSandwich();
         var size = 3 * granule;
+        var firstBytes = Pattern((int)granule, (byte)37);
+        var lastBytes = Pattern((int)granule, (byte)91);
+        harness.Write(address, firstBytes);
+        harness.Write(address + 2 * granule, lastBytes);
+        var source = harness.Worker.Run(() =>
+            harness.Cache.ObtainBufferForImage(address, size));
+        var uploaded = harness.ReadBack(source.Buffer, source.Offset, size);
+        Assert.Equal(firstBytes, uploaded.AsSpan(0, (int)granule).ToArray());
+        Assert.All(uploaded.AsSpan((int)granule, (int)granule).ToArray(), value => Assert.Equal(0, value));
+        Assert.Equal(lastBytes, uploaded.AsSpan(2 * (int)granule, (int)granule).ToArray());
+        Assert.True(harness.Memory.IsBackedRange(address, granule));
+        Assert.True(harness.Memory.IsBackedRange(address + 2 * granule, granule));
         harness.Worker.Run(() =>
         {
-            var failure = Assert.Throws<SchedulerFatalException>(() =>
-                harness.Cache.ObtainBufferForImage(address, size));
-            Assert.Contains("Could not read the mapped guest image backing", failure.Message);
-            Assert.Contains($"address=0x{address:X16} size=0x{size:X16}", failure.Message);
-            Assert.Contains("range_backed=False first_byte_backed=True last_byte_backed=True", failure.Message);
-            Assert.True(harness.Memory.IsBackedRange(address, granule));
-            Assert.True(harness.Memory.IsBackedRange(address + 2 * granule, granule));
             _ = harness.Cache.ObtainBufferForImage(address, granule);
             harness.Scheduler.Finish();
         });
