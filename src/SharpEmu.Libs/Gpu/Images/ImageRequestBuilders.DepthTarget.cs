@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -56,6 +57,24 @@ public static partial class ImageRequestBuilders
         }
 
         return Format.Undefined;
+    }
+
+    // A depth test that reads the surface is bound to DB_Z_READ_BASE, so a differing write base
+    // cannot receive the stores in the same draw. Warn once per distinct pair instead of
+    // faulting; reads stay correct and the frame keeps rendering.
+    private static readonly ConcurrentDictionary<(ulong Read, ulong Write), byte> WarnedSplitDepthBases = new();
+
+    private static void WarnSplitDepthBases(ulong read, ulong write)
+    {
+        if (WarnedSplitDepthBases.Count >= 32 || !WarnedSplitDepthBases.TryAdd((read, write), 0))
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[GPU][WARN] Depth test reads 0x{read:X16} while writes target 0x{write:X16}; " +
+            "attaching the read surface so the test sees the correct values. " +
+            "The write surface is not updated by this draw.");
     }
 
     // Builds the request for the bound depth target. Null when no depth or stencil state is active.
@@ -119,12 +138,24 @@ public static partial class ImageRequestBuilders
             }
         }
 
-        // Depth writes land in DB_Z_WRITE_BASE. It normally equals DB_Z_READ_BASE,
-        // but a title can bind different read and write surfaces (for example a
-        // depth resolve); honour the write surface when writes are enabled.
+        // DB_Z_READ_BASE and DB_Z_WRITE_BASE normally match. When they differ, hardware tests
+        // depth against the read surface and stores into the write surface; a single attachment
+        // cannot do both. A test that inspects the loaded value must still read the correct
+        // surface, so it attaches the read base; only a pass that cannot read (compare Always,
+        // or no test at all) attaches the write base. Titles that separate the surfaces this way
+        // (BF1 does) would otherwise fault in the middle of a frame.
+        var depthCompareReads = depthWords.DepthTestEnabled && depthWords.DepthCompare != 7;
+        var depthTestActive = depthCompareReads || depthWords.DepthBoundsEnabled;
+        var depthWriteActive = !depthWords.DepthWriteDisabled && depthWords.ZWriteBase != 0;
+        var splitDepthBases = depthWriteActive && depthTestActive && depthWords.ZWriteBase != depthWords.ZReadBase;
+        if (!copyMode && splitDepthBases)
+        {
+            WarnSplitDepthBases(depthWords.ZReadBase, depthWords.ZWriteBase);
+        }
+
         var depthAddress = copyMode && writeBuffer
             ? depthWords.ZWriteBase
-            : !copyMode && !depthWords.DepthWriteDisabled && depthWords.ZWriteBase != 0
+            : !copyMode && depthWriteActive && !depthTestActive
                 ? depthWords.ZWriteBase
                 : depthWords.ZReadBase;
         var stencilAddress = copyMode && writeBuffer ? depthWords.StencilWriteBase : depthWords.StencilReadBase;
