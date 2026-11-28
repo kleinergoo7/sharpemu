@@ -1157,6 +1157,119 @@ public sealed class GnmComputeExportsTests
         Assert.Contains("gcn-mip-layout-unimplemented:0-1", writer.ToString());
     }
 
+    private static uint[] Tile13Words(ulong source) =>
+        [(uint)(source >> 8), 0, 63u | (63u << 14), (13u << 20) | 0xFAC];
+
+    [Fact]
+    public void ScratchBudgetExhaustionReclaimsPreparedReservations()
+    {
+        var context = Context(0x40000);
+        const ulong source1 = Base + 0x10000;
+        const ulong source2 = Base + 0x14000;
+        const ulong source3 = Base + 0x18000;
+        var next = Base + 0x20000;
+        var allocations = 0;
+        var released = new List<(ulong Address, ulong Size)>();
+        // 64x64 RGBA32 tile-13 detiles to exactly 0x4000 bytes, so two
+        // reservations fill this 0x8000 budget and the third must reclaim.
+        var detiler = new GcnSampledImageDetiler(context.Memory,
+            size => { var address = next; next += (size + 0x3FFFUL) & ~0x3FFFUL; allocations++; return address; },
+            (address, size) => { released.Add((address, size)); return true; },
+            maxScratchBytes: 0x8000);
+        Assert.True(detiler.TryDetile(Tile13Words(source1), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest1, out var failure1, deferPreparation: true));
+        Assert.Equal("", failure1);
+        Assert.True(detiler.TryDetile(Tile13Words(source2), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest2, out var failure2, deferPreparation: true));
+        Assert.Equal("", failure2);
+        Assert.NotEqual(dest1, dest2);
+        Assert.True(detiler.TryDetile(Tile13Words(source3), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest3, out var failure3, deferPreparation: true));
+        Assert.Equal("", failure3);
+        Assert.NotEqual(0UL, dest3);
+        Assert.Equal(3, allocations);
+        var release = Assert.Single(released);
+        Assert.Equal(0x4000UL, release.Size);
+        Assert.Contains(release.Address, new[] { dest1, dest2 });
+    }
+
+    [Fact]
+    public void RedetilingTheSameKeyRewritesTheSameScratchAddress()
+    {
+        var context = Context(0x40000);
+        const ulong source = Base + 0x10000;
+        var marker = new byte[4];
+        Assert.True(context.Memory.TryWrite(source, new byte[] { 0x11, 0x11, 0x11, 0x11 }));
+        var next = Base + 0x20000;
+        var allocations = 0;
+        var detiler = new GcnSampledImageDetiler(context.Memory,
+            size => { var address = next; next += (size + 0x3FFFUL) & ~0x3FFFUL; allocations++; return address; },
+            (address, size) => true,
+            maxScratchBytes: 0x10000);
+        Assert.True(detiler.TryDetile(Tile13Words(source), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest1, out _, deferPreparation: false));
+        Assert.Equal(1, allocations);
+        GcnSampledImageDetiler.AdvanceEpoch();
+        GcnSampledImageDetiler.AdvanceEpoch();
+        Assert.True(context.Memory.TryWrite(source, new byte[] { 0x22, 0x22, 0x22, 0x22 }));
+        Assert.True(detiler.TryDetile(Tile13Words(source), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest2, out var failure2, deferPreparation: false));
+        Assert.Equal("", failure2);
+        Assert.Equal(dest1, dest2);
+        Assert.Equal(1, allocations);
+        Assert.True(context.Memory.TryRead(dest2, marker));
+        Assert.Equal(0x22222222u, BinaryPrimitives.ReadUInt32LittleEndian(marker));
+    }
+
+    [Fact]
+    public void ExhaustedBudgetWithoutReleaseStillFailsLoudly()
+    {
+        var context = Context(0x40000);
+        const ulong source1 = Base + 0x10000;
+        const ulong source2 = Base + 0x14000;
+        const ulong source3 = Base + 0x18000;
+        var next = Base + 0x20000;
+        var detiler = new GcnSampledImageDetiler(context.Memory,
+            size => { var address = next; next += (size + 0x3FFFUL) & ~0x3FFFUL; return address; },
+            maxScratchBytes: 0x8000);
+        Assert.True(detiler.TryDetile(Tile13Words(source1), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out _, deferPreparation: true));
+        Assert.True(detiler.TryDetile(Tile13Words(source2), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out _, deferPreparation: true));
+        Assert.False(detiler.TryDetile(Tile13Words(source3), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out var dest3, out var failure3, deferPreparation: true));
+        Assert.Equal(0UL, dest3);
+        Assert.Contains("gcn-tile13-backing-unavailable:0x4000", failure3);
+    }
+
+    [Fact]
+    public void FailedReleaseKeepsTheBudgetAccountingHonest()
+    {
+        var context = Context(0x40000);
+        const ulong source1 = Base + 0x10000;
+        const ulong source2 = Base + 0x14000;
+        const ulong source3 = Base + 0x18000;
+        const ulong source4 = Base + 0x1C000;
+        var next = Base + 0x20000;
+        var released = new List<(ulong Address, ulong Size)>();
+        var detiler = new GcnSampledImageDetiler(context.Memory,
+            size => { var address = next; next += (size + 0x3FFFUL) & ~0x3FFFUL; return address; },
+            (address, size) => { released.Add((address, size)); return false; },
+            maxScratchBytes: 0x8000);
+        Assert.True(detiler.TryDetile(Tile13Words(source1), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out _, deferPreparation: true));
+        Assert.True(detiler.TryDetile(Tile13Words(source2), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out _, deferPreparation: true));
+        Assert.False(detiler.TryDetile(Tile13Words(source3), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out var failure3, deferPreparation: true));
+        Assert.Contains("gcn-tile13-backing-unavailable:0x4000", failure3);
+        // The failed release freed nothing: the budget is still exhausted.
+        Assert.False(detiler.TryDetile(Tile13Words(source4), 64, 64, 64, 1, 1, false,
+            GuestPixelFormat.Bits32Float, out _, out var failure4, deferPreparation: true));
+        Assert.Contains("gcn-tile13-backing-unavailable:0x4000", failure4);
+        Assert.NotEmpty(released);
+    }
+
     [Theory]
     [InlineData(10u, false)]
     [InlineData(10u, true)]
