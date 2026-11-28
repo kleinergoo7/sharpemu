@@ -370,14 +370,36 @@ public sealed class SubmissionSchedulerTests
         using var fatal = new FatalScope();
         using var scheduler = NewActiveScheduler(_device, _rendering);
         _device.FailSubmit = true;
+        _device.SubmitFailure = "ErrorDeviceLost";
         scheduler.Current.SetDebugInfo((uint)RecordedOperation.EopInterrupt, 99, 1, 2, 3, 4, 0xABCD);
+
+        var failure = Assert.Throws<SubmissionScheduler.DeviceLostException>(() => scheduler.Submit());
+
+        Assert.Contains("ErrorDeviceLost", failure.Message);
+        Assert.Contains("tick=1", failure.Message);
+        Assert.Contains("debug_op=4", failure.Message);
+        Assert.Contains("debug_submit=99", failure.Message);
+        Assert.Empty(fatal.Messages);
+        _device.FailSubmit = false;
+        _device.CompleteOnSubmit = true;
+    }
+
+    [Fact]
+    public void SubmitFailureForOtherResultsStaysFatal()
+    {
+        using var fatal = new FatalScope();
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        _device.FailSubmit = true;
+        _device.SubmitFailure = "ErrorInitializationFailed";
+        scheduler.Current.SetDebugInfo((uint)RecordedOperation.EopInterrupt, 7, 1, 2, 3, 4, 0xABCD);
 
         Assert.Throws<SchedulerFatalException>(() => scheduler.Submit());
 
         Assert.Equal(
-            "vkQueueSubmit failed: VK_ERROR_DEVICE_LOST, tick=1 debug_op=4 debug_submit=99 args=1,2,3,4,0x000000000000ABCD",
+            "vkQueueSubmit failed: ErrorInitializationFailed, tick=1 debug_op=4 debug_submit=7 args=1,2,3,4,0x000000000000ABCD",
             fatal.Messages.Single());
         _device.FailSubmit = false;
+        _device.SubmitFailure = "ErrorDeviceLost";
         _device.CompleteOnSubmit = true;
     }
 

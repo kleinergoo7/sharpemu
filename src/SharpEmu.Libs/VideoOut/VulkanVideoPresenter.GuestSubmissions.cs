@@ -118,9 +118,39 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var profile = RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueueSubmit);
-            var tick = deferSubmit ? _scheduler.FlushDeferred([]) : _scheduler.Flush();
+            ulong tick;
+            try
+            {
+                tick = deferSubmit ? _scheduler.FlushDeferred([]) : _scheduler.Flush();
+            }
+            catch
+            {
+                // A direct failure returns before the scheduler's submitted callback. Deferred
+                // auto-drain has already closed the batch, so this is a no-op for that path.
+                AbandonGuestBatch();
+                throw;
+            }
+
             _bufferCache?.OnBatchSubmitted();
             return tick;
+        }
+
+        private void AbandonGuestBatch()
+        {
+            if (!_batchOpen)
+            {
+                return;
+            }
+
+            _batchOpen = false;
+            var resources = _batchResources.ToArray();
+            var retireBuffers = _batchRetireBuffers.Count > 0 ? _batchRetireBuffers.ToArray() : [];
+            _batchResources.Clear();
+            _batchRetireBuffers.Clear();
+
+            // Tick zero cannot complete and is never enqueued; RetireGuestSubmission only recycles
+            // the owned resources and releases buffers that were not submitted.
+            RetireGuestSubmission(new PendingGuestSubmission(0UL, resources, retireBuffers));
         }
 
         private void PrepareGuestSubmission(SubmitBundle bundle)

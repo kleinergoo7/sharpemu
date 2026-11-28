@@ -52,6 +52,12 @@ public sealed class TickTimeline
 
         if (!_device.TryWaitTimeline(tick, out var failure))
         {
+            if (SubmissionScheduler.IsDeviceLostResult(failure))
+            {
+                throw new SubmissionScheduler.DeviceLostException(
+                    $"vkWaitSemaphores failed: {failure}, tick={tick}", deviceLost: true);
+            }
+
             throw SubmissionScheduler.Fatal($"vkWaitSemaphores failed: {failure}, tick={tick}");
         }
 

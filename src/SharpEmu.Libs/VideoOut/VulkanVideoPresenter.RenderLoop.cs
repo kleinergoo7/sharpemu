@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
 using Silk.NET.Vulkan;
 
@@ -26,6 +27,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        internal Action<string>? GuestCacheCollectionStageForTest;
+
         private void RunGuestCacheCollection(bool endsFrame)
         {
             ProcessGuestCacheReadbacks();
@@ -38,7 +41,81 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_imageCache.HoldsManyDestroyedImages && _scheduler.CurrentTick > 1 && !_scheduler.InsideTickCallback)
             {
                 _imageCache.NoteDestroyedImageReclaim();
-                _scheduler.Wait(_scheduler.CurrentTick - 1);
+                var waitTick = _scheduler.CurrentTick - 1;
+                GuestCacheCollectionStageForTest?.Invoke("initial_wait");
+                try
+                {
+                    _scheduler.Wait(waitTick);
+                }
+                catch (SubmissionScheduler.DeviceLostException submitException)
+                {
+                    // The pressure path forced a deferred submit which failed. Evict guest caches
+                    // and retire the oldest completed submission before making the one retry.
+                    Console.Error.WriteLine(
+                        $"[GPU][ERROR] cache-pressure submit lost tick={waitTick} buffers=n/a " +
+                        $"image_bytes={_imageCache.TotalUsedMemory} buffer_bytes={_bufferCache.TotalUsedMemory} " +
+                        $"pending_submits={_pendingGuestSubmissions.Count} submit={_lastSubmitDebugName}: " +
+                        $"{submitException.Message} — evicting before the caller-handled retry.");
+
+                    bool RecoverStage(string stage, Action action)
+                    {
+                        try
+                        {
+                            GuestCacheCollectionStageForTest?.Invoke(stage);
+                            action();
+                            return true;
+                        }
+                        catch (SubmissionScheduler.DeviceLostException retryException)
+                        {
+                            Console.Error.WriteLine(
+                                $"[GPU][ERROR] cache-pressure recovery failed stage={stage} tick={waitTick} " +
+                                $"image_bytes={_imageCache.TotalUsedMemory} buffer_bytes={_bufferCache.TotalUsedMemory} " +
+                                $"pending_submits={_pendingGuestSubmissions.Count} submit={_lastSubmitDebugName}: " +
+                                $"{retryException.Message} — dropping frame, game keeps running.");
+                            if (!TryMarkDeviceLost(retryException))
+                            {
+                                throw;
+                            }
+
+                            return false;
+                        }
+                    }
+
+                    if (!RecoverStage("image_eviction", () =>
+                    {
+                        using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.ImageCollect))
+                        {
+                            _imageCache.RunGarbageCollector(endsFrame);
+                        }
+                    }))
+                    {
+                        return;
+                    }
+
+                    if (!RecoverStage("buffer_eviction", () =>
+                    {
+                        using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.BufferCollect))
+                        {
+                            _bufferCache.RunGarbageCollector();
+                        }
+                    }))
+                    {
+                        return;
+                    }
+
+                    if (!RecoverStage("submission_collection", () => CollectCompletedGuestSubmissions(waitForOldest: true)))
+                    {
+                        return;
+                    }
+
+                    // Collection may already have retried through EnsureSubmitted. In that case
+                    // this wait cannot submit again; otherwise this is the single retry attempt.
+                    if (!RecoverStage("explicit_wait", () => _scheduler.Wait(waitTick)))
+                    {
+                        return;
+                    }
+                }
+
                 _scheduler.RunCompletedOperations();
             }
 
