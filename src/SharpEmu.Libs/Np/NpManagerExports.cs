@@ -411,6 +411,7 @@ public static partial class NpManagerExports
             return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_OK);
         }
 
+        var retryAfterDispatch = new List<NpStateCallbackState.StateEvent>();
         while (NpStateCallbackState.TryTakeDispatch(
                    out var stateEvent,
                    out var legacy,
@@ -422,9 +423,10 @@ public static partial class NpManagerExports
                 $"dispatch_state_callback user={stateEvent.UserId} state={stateEvent.State} " +
                 $"from={reason} legacy={legacy is not null} a={callbacks.Length} toolkit={toolkit is not null}");
 
+            var retryTransition = false;
             if (legacy is { } classic)
             {
-                _ = scheduler.TryCallGuestFunction(
+                var delivered = scheduler.TryCallGuestFunction(
                     ctx,
                     classic.Callback,
                     stateEvent.UserId,
@@ -436,15 +438,16 @@ public static partial class NpManagerExports
                     "np_state_callback",
                     out _,
                     out var legacyError);
-                if (legacyError is not null)
+                if (!delivered || legacyError is not null)
                 {
-                    TraceNp($"state_callback_failed: {legacyError}");
+                    TraceNp($"state_callback_failed: {legacyError ?? "not delivered"}");
+                    retryTransition = true;
                 }
             }
 
             foreach (var (callback, userData) in callbacks)
             {
-                _ = scheduler.TryCallGuestFunction(
+                var delivered = scheduler.TryCallGuestFunction(
                     ctx,
                     callback,
                     stateEvent.UserId,
@@ -455,15 +458,16 @@ public static partial class NpManagerExports
                     "np_state_callback_a",
                     out _,
                     out var callbackError);
-                if (callbackError is not null)
+                if (!delivered || callbackError is not null)
                 {
-                    TraceNp($"state_callback_a_failed: {callbackError}");
+                    TraceNp($"state_callback_a_failed: {callbackError ?? "not delivered"}");
+                    retryTransition = true;
                 }
             }
 
             if (toolkit is { } toolkitCallback)
             {
-                _ = scheduler.TryCallGuestFunction(
+                var delivered = scheduler.TryCallGuestFunction(
                     ctx,
                     toolkitCallback.Callback,
                     stateEvent.UserId,
@@ -474,15 +478,16 @@ public static partial class NpManagerExports
                     "np_state_callback_toolkit",
                     out _,
                     out var toolkitError);
-                if (toolkitError is not null)
+                if (!delivered || toolkitError is not null)
                 {
-                    TraceNp($"state_callback_toolkit_failed: {toolkitError}");
+                    TraceNp($"state_callback_toolkit_failed: {toolkitError ?? "not delivered"}");
+                    retryTransition = true;
                 }
             }
 
             if (reachability is { } reachabilityCallback)
             {
-                _ = scheduler.TryCallGuestFunction(
+                var delivered = scheduler.TryCallGuestFunction(
                     ctx,
                     reachabilityCallback.Callback,
                     stateEvent.UserId,
@@ -493,11 +498,25 @@ public static partial class NpManagerExports
                     "np_reachability_callback",
                     out _,
                     out var reachabilityError);
-                if (reachabilityError is not null)
+                if (!delivered || reachabilityError is not null)
                 {
-                    TraceNp($"reachability_callback_failed: {reachabilityError}");
+                    TraceNp($"reachability_callback_failed: {reachabilityError ?? "not delivered"}");
+                    NpStateCallbackState.RequeueReachability();
                 }
             }
+
+            if (retryTransition)
+            {
+                // Do not lose the transition because one guest callback faulted. Collect it so
+                // the retry happens on a later poll, not in this loop (which would spin).
+                retryAfterDispatch.Add(stateEvent);
+            }
+        }
+
+        // Requeue in reverse so the transitions keep their original order at the head.
+        for (var index = retryAfterDispatch.Count - 1; index >= 0; index--)
+        {
+            NpStateCallbackState.Requeue(retryAfterDispatch[index]);
         }
 
         return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_OK);

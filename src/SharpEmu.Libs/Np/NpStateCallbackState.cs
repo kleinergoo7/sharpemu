@@ -25,7 +25,7 @@ internal static class NpStateCallbackState
     // offline reports Unavailable (np_manager.cpp:641-655).
     internal const int ReachabilityUnavailable = 0;
 
-    internal readonly record struct StateEvent(ulong UserId, int State);
+    internal readonly record struct StateEvent(ulong UserId, int State, int Attempt = 0);
 
     private static readonly object Gate = new();
     private static readonly Queue<StateEvent> Pending = new();
@@ -39,6 +39,10 @@ internal static class NpStateCallbackState
     // small cap is enough to observe it; beyond that drop the oldest instead
     // of growing without bound when the guest never polls.
     private const int MaxQueuedEvents = 8;
+    // A guest callback that faults once may be transiently unavailable (for example while
+    // its thread is being set up). Retry the transition a bounded number of times instead
+    // of losing it, but never spin on a permanently invalid callback pointer.
+    private const int MaxDispatchRetries = 3;
 
     internal static void QueueState(ulong userId, int state)
     {
@@ -134,6 +138,37 @@ internal static class NpStateCallbackState
             _reachability = null;
             _reachabilityReported = false;
             _nextCallbackId = 0;
+        }
+    }
+
+    // Puts a transition taken for dispatch back at the head of the queue with a retry count.
+    internal static void Requeue(in StateEvent stateEvent)
+    {
+        if (stateEvent.Attempt >= MaxDispatchRetries)
+        {
+            Console.Error.WriteLine("[LOADER][TRACE] np.state_dispatch_dropped_after_retries");
+            return;
+        }
+
+        lock (Gate)
+        {
+            var pending = new StateEvent[Pending.Count + 1];
+            pending[0] = stateEvent with { Attempt = stateEvent.Attempt + 1 };
+            Pending.CopyTo(pending, 1);
+            Pending.Clear();
+            foreach (var entry in pending)
+            {
+                Pending.Enqueue(entry);
+            }
+        }
+    }
+
+    // A failed reachability callback was marked reported before the call; allow a retry.
+    internal static void RequeueReachability()
+    {
+        lock (Gate)
+        {
+            _reachabilityReported = false;
         }
     }
 
