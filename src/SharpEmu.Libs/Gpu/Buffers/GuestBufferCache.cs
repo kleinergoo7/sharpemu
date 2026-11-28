@@ -1702,7 +1702,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    public void RunGarbageCollector()
+    private const long RetirementReviewMilliseconds = 200;
+    private long _nextRetirementReview;
+
+    public void RunGarbageCollector(bool force = false)
     {
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
@@ -1711,6 +1714,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             return;
         }
+
+        // The retirement scan cost grows with the registered set, so a steady
+        // frame retires in batches instead of paying for a collection each time.
+        // The critical threshold and pressure recovery still collect at once.
+        var now = Environment.TickCount64;
+        if (!force && !retirement.DownloadDirtyBuffers && now < _nextRetirementReview)
+        {
+            return;
+        }
+        _nextRetirementReview = now + RetirementReviewMilliseconds;
 
         var dirtyBuffers = new List<ResourceSlotIdentifier>();
         var copies = new List<DownloadPiece>();
