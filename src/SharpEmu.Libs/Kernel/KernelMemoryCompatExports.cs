@@ -112,6 +112,13 @@ public static partial class KernelMemoryCompatExports
     private static readonly object _guestMountGate = new();
     private static readonly DirectMemoryAllocationMap _directAllocations = new(GuestMemoryLayout.DirectBytes);
     private static readonly Dictionary<ulong, LibcHeapAllocation> _libcAllocations = new();
+    // Every libc allocation change invalidates the per-thread last-hit range, so a freed
+    // block can never be served from the cache. Probes repeat the same range on hot paths,
+    // making this a cheap alternative to the locked linear scan.
+    private static long _libcAllocationGeneration;
+
+    [ThreadStatic]
+    private static (ulong Start, ulong End, long Generation) _lastLibcRange;
     // Keep mappings in address order for range and virtual-memory queries.
     private static readonly MappedRegionTable _mappedRegions = new();
     private static readonly Dictionary<ulong, string> _mappedRegionNames = new();
@@ -6827,6 +6834,7 @@ public static partial class KernelMemoryCompatExports
         lock (_libcAllocGate)
         {
             _libcAllocations[alignedAddress] = new LibcHeapAllocation(baseAddress, actualSize, alignment);
+            Interlocked.Increment(ref _libcAllocationGeneration);
         }
 
         try
@@ -6952,6 +6960,8 @@ public static partial class KernelMemoryCompatExports
             {
                 return;
             }
+
+            Interlocked.Increment(ref _libcAllocationGeneration);
         }
 
         Marshal.FreeHGlobal(allocation.BaseAddress);
@@ -7026,9 +7036,19 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    // Whether the whole range lies inside one live libc heap allocation.
+    // Whether the whole range lies inside one live libc heap allocation. Marshal.AllocHGlobal
+    // blocks are readable and writable, so writeAccess needs no extra distinction.
     private static bool IsTrackedLibcRange(ulong address, ulong length)
     {
+        var generation = Volatile.Read(ref _libcAllocationGeneration);
+        var cached = _lastLibcRange;
+        if (cached.Generation == generation && cached.End > cached.Start &&
+            address >= cached.Start && address - cached.Start <= cached.End - cached.Start &&
+            length <= cached.End - address)
+        {
+            return true;
+        }
+
         lock (_libcAllocGate)
         {
             foreach (var (allocationAddress, allocation) in _libcAllocations)
@@ -7037,6 +7057,7 @@ public static partial class KernelMemoryCompatExports
                 if (address >= allocationAddress && address - allocationAddress <= size &&
                     length <= size - (address - allocationAddress))
                 {
+                    _lastLibcRange = (allocationAddress, allocationAddress + size, generation);
                     return true;
                 }
             }
