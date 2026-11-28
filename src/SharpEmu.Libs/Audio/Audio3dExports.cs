@@ -241,27 +241,14 @@ public static class Audio3dExports
                 return ctx.SetReturn(Audio3dErrorInvalidPort);
             }
 
-            var hasPending = false;
+            // Flush drops everything queued for the port: already mixed output and the PCM
+            // objects still hold. Mixing one frame only to discard it left the rest queued.
+            port.MixedQueue.Clear();
             foreach (var obj in port.Objects.Values)
             {
-                if (obj.PcmQueue.Count != 0)
-                {
-                    hasPending = true;
-                    break;
-                }
+                obj.PcmQueue.Clear();
             }
 
-            if (port.MixedQueue.Count == 0 && hasPending)
-            {
-                MixPortFrame(port);
-            }
-
-            if (port.MixedQueue.Count == 0)
-            {
-                return ctx.SetReturn(0);
-            }
-
-            port.MixedQueue.Clear();
             return ctx.SetReturn(0);
         }
     }
