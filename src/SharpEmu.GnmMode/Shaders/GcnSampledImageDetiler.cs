@@ -582,7 +582,7 @@ internal sealed class GcnSampledImageDetiler(
             for (var layer = 0u; layer < layers; layer++)
                 transfers[level * layers + layer] = new TileTransfer
                 {
-                    Kind = TileBlockKind.GcnThin1D,
+                    Kind = macroLevel ? TileBlockKind.GcnThin2DThin : TileBlockKind.GcnThin1D,
                     BytesPerElement = element.Bytes,
                     // The macro address equation already leaps one whole slice
                     // per array index; only micro levels add a raw slice stride.
@@ -596,7 +596,7 @@ internal sealed class GcnSampledImageDetiler(
                     Pitch = targetPitch,
                     TiledWidth = sourcePitches[level],
                     TiledHeight = sourceHeights[level],
-                    SurfaceZ = thick ? layer & 3u : 0,
+                    SurfaceZ = thick ? layer & 3u : macroLevel ? layer : 0u,
                 };
         }
         return new Geometry(sourceBytes, destBytes, transfers, element.Bytes, macroLevelMask, null);
@@ -609,6 +609,13 @@ internal sealed class GcnSampledImageDetiler(
     // (rotated per array slice), and the remaining bits the offset above the
     // pipe interleave. Tile split is never reached for one-sample thin modes:
     // 64 * bytes <= min(1024, max(256, 2 * 64 * bytes)) for bytes 1..16.
+    internal static ulong MacroTiledOffset(in TileTransfer transfer, uint x, uint y, uint layer, uint bytes)
+    {
+        var index = BitOperations.Log2(bytes);
+        return transfer.TiledOffset + Thin2DThinAddress(transfer, x, y, layer, bytes,
+            MacroBankHeights[index], MacroBanks[index], MacroAspects[index]);
+    }
+
     private static ulong Thin2DThinAddress(in TileTransfer transfer, uint x, uint y, uint slice,
         uint bytes, uint bankHeight, uint banks, uint aspect)
     {
@@ -707,10 +714,9 @@ internal sealed class GcnSampledImageDetiler(
     private bool TryDetileOnGpu(ShadowKey key, Geometry geometry, out ulong destination, ulong preparedAddress = 0)
     {
         destination = 0;
-        // The GPU tiler only carries the microtile block shapes; Thin2DThin's
-        // macro bank/pipe equation is CPU-side only, so the normal CPU fallback
-        // (including the GPU-write readback path) handles it.
-        if (key.Thick || key.Macro || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
+        // The GPU tiler carries the microtile and Thin2DThin macro equations;
+        // thick (tile19) surfaces still read back and detile on the CPU.
+        if (key.Thick || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
             return false;
         ulong address;
         lock (_gate)

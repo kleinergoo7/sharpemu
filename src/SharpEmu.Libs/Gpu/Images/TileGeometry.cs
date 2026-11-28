@@ -52,6 +52,7 @@ public enum TileBlockKind : uint
     Depth64KB,
     RenderTarget64KBGen5,
     GcnThin1D,
+    GcnThin2DThin,
 }
 
 public readonly record struct TileBlockLayout(TileBlockKind Kind, uint BytesPerElement, uint BlockSize, uint BlockWidth, uint BlockHeight, uint BlockDepth)
@@ -505,7 +506,7 @@ public static partial class TileGeometry
     public static bool TryGetBlockLayout(TileBlockKind kind, uint bytesPerElement, out TileBlockLayout layout)
     {
         layout = default;
-        if (kind == TileBlockKind.GcnThin1D)
+        if (kind is TileBlockKind.GcnThin1D or TileBlockKind.GcnThin2DThin)
         {
             if (!BitOperations.IsPow2(bytesPerElement) || bytesPerElement > GcnMicroTileMaxBytes)
             {

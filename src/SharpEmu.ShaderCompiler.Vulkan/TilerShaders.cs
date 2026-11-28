@@ -17,6 +17,7 @@ public enum TilerBlockShape
     Depth64KB,
     RenderTarget64KBGen5,
     GcnThin1D,
+    GcnThin2DThin,
 }
 
 // Assembles the tiler compute shaders: block copies per shape and element size,
@@ -327,6 +328,7 @@ public static class TilerShaders
         TilerBlockShape.Standard64KB3D or TilerBlockShape.Prt64KB3D => (Thick64KBExtent(bytes), 65536),
         TilerBlockShape.Depth64KB => (ThinExtent(65536, bytes, 256, 128, 128), 65536),
         TilerBlockShape.GcnThin1D => ((8, 8, 1), 64 * bytes),
+        TilerBlockShape.GcnThin2DThin => ((8, 8, 1), 64 * bytes),
         _ => throw new ArgumentOutOfRangeException(nameof(shape)),
     };
 
@@ -374,9 +376,87 @@ public static class TilerShaders
                 return shaderModule.Xor(ZSpread(shaderModule, z), XorTerms(shaderModule, x, y, z, DepthTerms(bytes)));
             case TilerBlockShape.GcnThin1D:
                 return XorTerms(shaderModule, x, y, z, GcnThin1DTerms(bytes));
+            case TilerBlockShape.GcnThin2DThin:
+                return Thin2DThinOffset(shaderModule, bytes, x, y, z);
             default:
                 throw new ArgumentOutOfRangeException(nameof(shape));
         }
+    }
+
+    private static uint Thin2DThinOffset(ShaderModuleContext shaderModule, uint bytes, uint x, uint y, uint z)
+    {
+        uint[] bankHeights = [4, 2, 1, 1, 1];
+        uint[] bankCounts = [16, 16, 16, 16, 8];
+        uint[] aspects = [4, 2, 2, 2, 1];
+        var index = (int)Log2(bytes);
+        var bankHeight = bankHeights[index];
+        var banks = bankCounts[index];
+        var aspect = aspects[index];
+        var microBytes = 64u * bytes;
+        var macroPitch = 64u * aspect;
+        var macroHeight = 8u * bankHeight * banks / aspect;
+        var macroTileBytes = (ulong)microBytes * (macroPitch / 8u) * (macroHeight / 8u) / (8u * banks);
+        var builder = shaderModule;
+        uint Bit(uint value, uint bit) => builder.And(builder.ShiftRight(value, bit), builder.GetUnsignedConstant(1u));
+
+        // BlocksPerRow is TiledWidth/8; one macro tile row spans 8*aspect microtiles.
+        var tilesPerRow = builder.Divide(builder.LoadArgument(8), builder.GetUnsignedConstant(8u * aspect));
+        var tileRow = builder.Divide(y, builder.GetUnsignedConstant(macroHeight));
+        var tileColumn = builder.Divide(x, builder.GetUnsignedConstant(macroPitch));
+        var macroIndex = builder.Add(builder.Multiply(tileRow, tilesPerRow), tileColumn);
+        var macroOffset = builder.Multiply(macroIndex, builder.GetUnsignedConstant((uint)macroTileBytes));
+        var morton = BlockOffset(builder, TilerBlockShape.GcnThin1D, bytes, x, y, z);
+        var bankRow = builder.Multiply(
+            builder.And(builder.ShiftRight(y, 3), builder.GetUnsignedConstant(bankHeight - 1u)),
+            builder.GetUnsignedConstant(microBytes));
+        // The slice stride is in pre-packing units: macro tiles per row times the
+        // macro rows per slice times the macro tile stride. BlocksPerSlice is
+        // TiledHeight/8 rows of BlocksPerRow microtiles.
+        var tileRows = builder.Divide(builder.LoadArgument(9), builder.LoadArgument(8));
+        var macroRows = builder.Divide(builder.Multiply(tileRows, builder.GetUnsignedConstant(8u)),
+            builder.GetUnsignedConstant(macroHeight));
+        var sliceStride = builder.Multiply(builder.Multiply(tilesPerRow, macroRows),
+            builder.GetUnsignedConstant((uint)macroTileBytes));
+        // The array index arrives as the z coordinate.
+        var total = builder.Add(builder.Add(builder.Multiply(z, sliceStride), macroOffset),
+            builder.Add(morton, bankRow));
+        var tileX = builder.ShiftRight(x, 3);
+        var tileY = builder.ShiftRight(y, 3);
+        var pipe = builder.Or(
+            builder.Or(
+                builder.Xor(builder.Xor(Bit(tileX, 0), Bit(tileY, 0)), Bit(tileX, 1)),
+                builder.ShiftLeft(builder.Xor(Bit(tileX, 1), Bit(tileY, 1)), 1)),
+            builder.ShiftLeft(builder.Xor(Bit(tileX, 2), Bit(tileY, 2)), 2));
+        var bankX = builder.ShiftRight(x, 6);
+        var bankY = builder.ShiftRight(builder.ShiftRight(y, 3), Log2(bankHeight));
+        var bank = banks switch
+        {
+            16 => builder.Or(
+                builder.Or(
+                    builder.Xor(Bit(bankX, 0), Bit(bankY, 3)),
+                    builder.ShiftLeft(builder.Xor(builder.Xor(Bit(bankX, 1), Bit(bankY, 2)), Bit(bankY, 3)), 1)),
+                builder.Or(
+                    builder.ShiftLeft(builder.Xor(Bit(bankX, 2), Bit(bankY, 1)), 2),
+                    builder.ShiftLeft(builder.Xor(Bit(bankX, 3), Bit(bankY, 0)), 3))),
+            8 => builder.Or(
+                builder.Or(
+                    builder.Xor(Bit(bankX, 0), Bit(bankY, 2)),
+                    builder.ShiftLeft(builder.Xor(builder.Xor(Bit(bankX, 1), Bit(bankY, 1)), Bit(bankY, 2)), 1)),
+                builder.ShiftLeft(builder.Xor(Bit(bankX, 2), Bit(bankY, 0)), 2)),
+            4 => builder.Or(
+                builder.Xor(Bit(bankX, 0), Bit(bankY, 1)),
+                builder.ShiftLeft(builder.Xor(Bit(bankX, 1), Bit(bankY, 0)), 1)),
+            _ => builder.Xor(Bit(bankX, 0), Bit(bankY, 0)),
+        };
+        bank = builder.And(builder.Xor(bank, builder.Multiply(builder.GetUnsignedConstant(banks / 2u - 1u), z)),
+            builder.GetUnsignedConstant(banks - 1u));
+        return builder.Or(
+            builder.Or(
+                builder.And(total, builder.GetUnsignedConstant(0xFFu)),
+                builder.ShiftLeft(pipe, 8)),
+            builder.Or(
+                builder.ShiftLeft(bank, 11),
+                builder.ShiftLeft(builder.ShiftRight(total, 8), 11u + Log2(banks))));
     }
 
     private static void CopyElement(ShaderModuleContext shaderModule, uint source, uint destination, uint bytes)
@@ -437,8 +517,11 @@ public static class TilerShaders
         var blockY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(py, shaderModule.GetUnsignedConstant(extent.Height)));
         var blockZ = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(pz, shaderModule.GetUnsignedConstant(extent.Depth)));
         var blockIndex = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(blockZ, shaderModule.LoadArgument(9)), shaderModule.Multiply(blockY, shaderModule.LoadArgument(8))), blockX);
-        var offset = BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5)));
-        var tiled = shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)), offset);
+        var tiledZ = shaderModule.Add(pz, shaderModule.LoadArgument(5));
+        var tiled = shape == TilerBlockShape.GcnThin2DThin
+            ? BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, tiledZ)
+            : shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)),
+                BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, tiledZ));
         var linear = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(pz, shaderModule.LoadArgument(7)), shaderModule.Multiply(py, shaderModule.LoadArgument(6))), shaderModule.Multiply(px, shaderModule.GetUnsignedConstant(elementBytes)));
         var sourceBase = shaderModule.LoadArgument(0);
         var destinationBase = shaderModule.LoadArgument(1);

@@ -343,6 +343,7 @@ public static partial class TileGeometry
         switch (layout.Kind)
         {
             case TileBlockKind.GcnThin1D:
+            case TileBlockKind.GcnThin2DThin:
                 offset = ((x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
                     ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3)) * bytes;
                 break;
