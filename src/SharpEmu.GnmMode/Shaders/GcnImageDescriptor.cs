@@ -272,15 +272,20 @@ public static class GcnImageDescriptor
             type is 9 or 13 && format == (uint)depth.Format &&
             widthMinusOne < depth.Width && heightMinusOne < depth.Height && lastArray < depth.Layers;
         var rowTexels = bytes == 0 ? 0 : 256 / bytes * BlockWidth(data);
+        // Tile 0 (ArrayLinearGeneral) has no pitch alignment: its descriptor pitch is the
+        // row stride even when it happens to match TileGeometry's aligned width. Register it
+        // so ResolveTexture uses that stride instead of recomputing one from the extent.
         var linearRepack = !colorTarget && !depthTarget && !microTiled && !macroTiled && rowTexels != 0 &&
-            pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels;
+            (tile == 0 || pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels);
 
         string? failure = null;
         if (type is < 8 or > 13)
             failure = $"unsupported-gcn-image-type:{type}";
         else if (format == uint.MaxValue || bytes == 0)
             failure = $"unmapped-gcn-format:{data}/{number}";
-        else if (!colorTarget && !depthTarget && (tile is not (8 or 13 or 14 or 19 or 31) || ((microTiled || macroTiled) && detiler is null)))
+        // Tile 0 is plain row-major storage, so it needs neither a detiler nor
+        // the aligned-tile pitch rules; its own pitch carries the row stride.
+        else if (!colorTarget && !depthTarget && (tile is not (0 or 8 or 13 or 14 or 19 or 31) || ((microTiled || macroTiled) && detiler is null)))
             failure = $"gcn-tiling-needs-detile:index-{tile}";
         else if (tile == 19 && type != VolumeImageType)
             failure = $"gcn-tile19-unsupported-shape:type={type}";

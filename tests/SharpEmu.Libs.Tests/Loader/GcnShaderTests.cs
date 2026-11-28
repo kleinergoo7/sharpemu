@@ -385,8 +385,8 @@ public sealed class GcnShaderTests
     [Fact]
     public void PlainLinearTileZeroLoadStillReturnsZeroTexels()
     {
-        // Tile-0 loads stay on the warned-zero path (TryLower's native-image
-        // fallback does not serve tile 0), so only the store widened.
+        // Tile-0 loads execute the native-image fallback, so this projection is
+        // only a zero placeholder for the skipped typed-buffer tail.
         var result = GcnStorageImageLowering.NormalizeProjection([0x10, 0x20, 0x30, 0xF009A002]);
         Assert.Equal(new uint[] { 0u, 0u, 0u, 0x38FACu }, result);
     }
@@ -459,6 +459,88 @@ public sealed class GcnShaderTests
         Assert.Equal(GuestTileMode.Linear, descriptor.TileMode);
         Assert.Equal(GuestImageType.Color2D, descriptor.Type);
         Assert.Equal(0u, descriptor.MaxMip);
+    }
+
+    [Theory]
+    [InlineData(900u)] // Unaligned row stride: the descriptor pitch replaces the aligned width.
+    [InlineData(1024u)] // Aligned but padded stride: still the descriptor pitch, not the extent.
+    public void PlainLinearTileZeroSampledLoadUsesTheDescriptorPitch(uint pitch)
+    {
+        const uint width = 896, height = 896, bytes = 2;
+        const ulong source = 0x400000, scratch = 0x800000;
+        var memory = new TileImageMemory(source, (int)(pitch * height * bytes), scratch, 0x1000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (2u << 20), (width - 1) | ((height - 1) << 14),
+            (9u << 28) | 0xFAC, // type 9 2D, tile 0 (ArrayLinearGeneral)
+            (pitch - 1) << 13, 0, 0, 0,
+        ];
+        var original = descriptor.ToArray();
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xC0FFEE01, "test-tile0-load");
+        Assert.Equal(original, descriptor);
+        Assert.NotEqual(new uint[8], normalized);
+        var translated = new TextureDescriptorWords(normalized);
+        Assert.Equal(source, translated.BaseAddress);
+        Assert.Equal(GuestPixelFormat.Bits16UNorm, translated.Format);
+        Assert.Equal(width, translated.Width + 1);
+        Assert.Equal(height, translated.Height + 1);
+        Assert.Equal(GuestImageType.Color2D, translated.Type);
+        Assert.Equal(GuestTileMode.Linear, translated.TileMode);
+        Assert.Equal(0u, translated.MaxMip);
+
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(normalized, shape, 0xC0FFEE01, 0);
+        var description = sampled.Request.Description;
+        Assert.Equal(source, description.Data.Address);
+        Assert.Equal((ulong)pitch * height * bytes, description.Data.Size);
+        Assert.Equal(pitch, description.Pitch);
+        var mip = description.MipLayout[0];
+        Assert.Equal(0ul, mip.Offset);
+        Assert.Equal((ulong)pitch * height * bytes, mip.Size);
+        Assert.Equal(pitch, mip.Pitch);
+        Assert.Equal(height, mip.Height);
+
+        // A decoy at the default aligned-width offset distinguishes the descriptor
+        // stride from a stride recomputed from the extent.
+        const uint row = 1, column = 3;
+        BinaryPrimitives.WriteUInt16LittleEndian(memory.Source.AsSpan((int)((row * pitch + column) * bytes)), (ushort)0x1234);
+        BinaryPrimitives.WriteUInt16LittleEndian(memory.Source.AsSpan((int)((row * 896 + column) * bytes)), (ushort)0xABCD);
+        Assert.Equal((ushort)0x1234, BinaryPrimitives.ReadUInt16LittleEndian(
+            memory.Source.AsSpan((int)((row * description.Pitch + column) * bytes))));
+        Assert.Equal(0, memory.SourceReads);
+        Assert.Equal(0, memory.Writes);
+    }
+
+    [Fact]
+    public void PlainLinearTileZeroSampledLoadWithAtcStillReturnsZeroTexels()
+    {
+        const ulong source = 0x410000;
+        var memory = new TileImageMemory(source, 0x10000, 0x600000, 0x1000);
+        var frontend = new GcnShaderFrontend(memory, _ => throw new InvalidOperationException("Unexpected detile allocation"));
+        uint[] descriptor =
+        [
+            (uint)(source >> 8), (2u << 20), 895u | (895u << 14),
+            (9u << 28) | (1u << 27) | 0xFAC, // ATC on tile 0 stays unsupported
+            899u << 13, 0, 0, 0,
+        ];
+        var original = descriptor.ToArray();
+        var writer = new StringWriter();
+        var previous = Console.Error;
+        uint[] normalized;
+        Console.SetError(writer);
+        try
+        {
+            normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xC0FFEE02, "test-tile0-atc");
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+        Assert.Equal(new uint[8], normalized);
+        Assert.Equal(original, descriptor);
+        Assert.Contains("gcn-atc-unimplemented", writer.ToString());
+        Assert.Equal(0, memory.SourceReads);
     }
 
     [Theory]
