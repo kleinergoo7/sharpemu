@@ -163,11 +163,11 @@ public sealed class CommandStreamQueue
         }
     }
 
-    public void EnqueueGraphics(ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public bool EnqueueGraphics(ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
     {
         if (dwordCount == 0)
         {
-            return;
+            return true;
         }
 
         lock (_gate)
@@ -176,15 +176,18 @@ public sealed class CommandStreamQueue
             {
                 ResetInterpreter = _graphicsDone,
             };
-            if (EnqueueLocked(submission))
+            var accepted = EnqueueLocked(submission);
+            if (accepted)
             {
                 _graphicsDone = false;
             }
+
+            return accepted;
         }
     }
 
     // Compute queues are addressed 0x20 to 0x57; queue id 1 is the first of them.
-    public void EnqueueCompute(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public bool EnqueueCompute(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
     {
         if (queue < GpuCommandInterpreter.ComputeQueueBase || queue >= GpuCommandInterpreter.ComputeQueueBase + ComputeQueueCount)
         {
@@ -198,7 +201,7 @@ public sealed class CommandStreamQueue
 
         lock (_gate)
         {
-            EnqueueLocked(new CommandSubmission(CommandSubmissionKind.Compute, (int)(queue - GpuCommandInterpreter.ComputeQueueBase) + 1, address, dwordCount, submissionId, geometrySnapshots));
+            return EnqueueLocked(new CommandSubmission(CommandSubmissionKind.Compute, (int)(queue - GpuCommandInterpreter.ComputeQueueBase) + 1, address, dwordCount, submissionId, geometrySnapshots));
         }
     }
 
@@ -227,8 +230,18 @@ public sealed class CommandStreamQueue
         // cannot turn known device loss into Fatal.
         if (_host.DeviceLost)
         {
+            // A dropped submission is not success. Fail the queue so Done/WaitForIdle
+            // waiters observe the loss and are released instead of blocking on work that
+            // will never run; DiscardAll remains the presenter's full drain.
+            if (_outcome == IdleOutcome.Completed)
+            {
+                _outcome = IdleOutcome.Failed;
+            }
+
             submission.ReleaseCommandBytes();
             ReportDeviceLossDropLocked(submission);
+            DropAllLocked();
+            Monitor.PulseAll(_gate);
             return false;
         }
 

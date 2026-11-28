@@ -29,10 +29,22 @@ internal static unsafe partial class VulkanVideoPresenter
         private sealed class VulkanDeviceLostException(string operation)
             : InvalidOperationException($"{operation} failed with {Result.ErrorDeviceLost}.");
 
+        // A submit failure that carries Vulkan out-of-memory is recoverable: the logical
+        // device is still usable and only the current frame must be dropped.
+        private static bool IsRecoverableSubmitOom(Exception exception) =>
+            exception is SubmissionScheduler.DeviceLostException { DeviceLost: false };
+
         private bool TryMarkDeviceLost(Exception exception)
         {
             // Only typed failures may mark the device lost. Allocation and invariant exceptions
             // can mention Vulkan error names without representing loss of the logical device.
+            // An out-of-memory submit failure also arrives as DeviceLostException so the
+            // recovery block can handle it, but it is not loss of the logical device.
+            if (exception is SubmissionScheduler.DeviceLostException scheduler && !scheduler.DeviceLost)
+            {
+                return false;
+            }
+
             if (exception is not SubmissionScheduler.DeviceLostException &&
                 exception is not VulkanDeviceLostException)
             {

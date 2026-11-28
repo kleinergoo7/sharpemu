@@ -72,11 +72,9 @@ internal static unsafe partial class VulkanVideoPresenter
                                 $"image_bytes={_imageCache.TotalUsedMemory} buffer_bytes={_bufferCache.TotalUsedMemory} " +
                                 $"pending_submits={_pendingGuestSubmissions.Count} submit={_lastSubmitDebugName}: " +
                                 $"{retryException.Message} — dropping frame, game keeps running.");
-                            if (!TryMarkDeviceLost(retryException))
-                            {
-                                throw;
-                            }
-
+                            // Device loss stops later frames; submit OOM is recoverable and
+                            // only this frame is dropped, so the window loop keeps running.
+                            _ = TryMarkDeviceLost(retryException);
                             return false;
                         }
                     }
@@ -191,6 +189,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 // keep the window loop pumping instead of tearing the presenter down.
                 if (!TryMarkDeviceLost(exception))
                 {
+                    if (IsRecoverableSubmitOom(exception))
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][WARN] Dropping frame after recoverable GPU memory exhaustion: {exception.Message}");
+                        return;
+                    }
+
                     throw;
                 }
             }

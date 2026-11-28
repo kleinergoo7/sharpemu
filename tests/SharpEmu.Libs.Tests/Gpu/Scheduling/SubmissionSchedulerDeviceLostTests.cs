@@ -396,18 +396,22 @@ public sealed class SubmissionSchedulerDeviceLostTests
     [Fact]
     public void PresenterMarksTypedSchedulerDeviceLoss()
     {
-        foreach (var message in new[]
-        {
-            "vkQueueSubmit2 failed: ErrorDeviceLost, tick=1",
-            "vkQueueSubmit2 failed: ErrorOutOfDeviceMemory, tick=2",
-            "vkQueueSubmit2 failed: ErrorOutOfHostMemory, tick=3",
-        })
-        {
-            var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
-            var failure = new SubmissionScheduler.DeviceLostException(message);
-            Assert.True(TryMarkDeviceLost(presenter, failure));
-            Assert.True((bool)Get(presenter, "_deviceLost"));
-        }
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        var failure = new SubmissionScheduler.DeviceLostException(
+            "vkQueueSubmit2 failed: ErrorDeviceLost, tick=1", deviceLost: true);
+        Assert.True(TryMarkDeviceLost(presenter, failure));
+        Assert.True((bool)Get(presenter, "_deviceLost"));
+    }
+
+    [Theory]
+    [InlineData("vkQueueSubmit2 failed: ErrorOutOfDeviceMemory, tick=2")]
+    [InlineData("vkQueueSubmit2 failed: ErrorOutOfHostMemory, tick=3")]
+    public void PresenterKeepsTheDeviceForRecoverableSubmitOom(string message)
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        var failure = new SubmissionScheduler.DeviceLostException(message, deviceLost: false);
+        Assert.False(TryMarkDeviceLost(presenter, failure));
+        Assert.False((bool)Get(presenter, "_deviceLost"));
     }
 
     [Theory]

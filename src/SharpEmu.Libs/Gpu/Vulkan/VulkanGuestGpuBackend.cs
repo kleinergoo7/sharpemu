@@ -70,7 +70,7 @@ internal sealed class VulkanGuestGpuBackend : IGuestGpuBackend
         ulong flipRequestId) =>
         VulkanVideoPresenter.TrySubmitGuestImage(videoOutHandle, displayBufferIndex, address, width, height, pitchInPixel, flipRequestId);
 
-    public void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots) =>
+    public bool SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots) =>
         VulkanVideoPresenter.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots);
 
     public IdleOutcome SubmitDone(ICpuMemory memory) =>
