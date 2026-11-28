@@ -412,7 +412,8 @@ public sealed class NetExportsTests
             context[CpuRegister.Rdi] = socket;
             context[CpuRegister.Rsi] = 0x1_0000_0100;
             context[CpuRegister.Rdx] = 4;
-            Assert.Equal(unchecked((int)0x80410116), NetExports.PosixSend(context));
+            // BSD reports EPIPE (errno 32), not EINVAL, when writing a shut-down socket.
+            Assert.Equal(unchecked((int)0x80410120), NetExports.PosixSend(context));
 
             // Zero-length sends still succeed; only real payloads are rejected.
             context[CpuRegister.Rdx] = 0;

@@ -19,6 +19,8 @@ public static class NetExports
     private const int NetErrorFault = unchecked((int)0x8041010E);
     private const int NetErrorAlreadyExists = unchecked((int)0x80410111);
     private const int NetErrorInvalidArgument = unchecked((int)0x80410116);
+    // SCE_NET_ERROR_EPIPE: errno 32, the BSD result of writing a socket shut down for output.
+    private const int NetErrorPipe = unchecked((int)0x80410120);
     private const int NetErrorTooManyFiles = unchecked((int)0x80410118);
     private const int NetErrorWouldBlock = unchecked((int)0x80410123);
     private const int NetErrorAddressInUse = unchecked((int)0x80410130);
@@ -32,6 +34,7 @@ public static class NetExports
     private const int NetErrnoInvalidArgument = 22;
     private const int NetErrnoTooManyFiles = 24;
     private const int NetErrnoWouldBlock = 35;
+    private const int NetErrnoPipe = 32;
     private const int NetErrnoAddressInUse = 48;
     private const int NetErrnoTooManyOpenFiles = 24;
     private const int NetErrnoNotInitialized = 200;
@@ -659,8 +662,9 @@ public static class NetExports
         // path reports end-of-stream after SHUT_RD.
         if (_shutdownDirections.TryGetValue(id, out var directions) && (directions & 2) != 0)
         {
+            // BSD reports EPIPE when writing a socket whose output was shut down, not EINVAL.
             TraceNet("socket.send.shutdown", id, unchecked((ulong)length), 0, 0);
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            return SetNetError(ctx, NetErrorPipe, NetErrnoPipe);
         }
 
         var payload = new byte[length];
