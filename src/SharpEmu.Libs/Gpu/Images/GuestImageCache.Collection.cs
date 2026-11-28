@@ -56,6 +56,14 @@ public sealed partial class GuestImageCache
 
         age = Math.Min(age, tick);
         var deletions = aggressive ? 40 : pressured ? 20 : 10;
+        // A streaming title can create far more surfaces per frame than the fixed batch,
+        // so scale the batch with the overage while it stays bounded per collection.
+        if (pressured)
+        {
+            var threshold = aggressive ? _criticalMemoryBytes : _memoryPressureBytes;
+            var cap = aggressive ? 160 : 64;
+            deletions = (int)Math.Min((ulong)cap, (ulong)deletions + (_totalUsedMemory - threshold) / (8UL << 20));
+        }
         var candidates = new List<ResourceSlotIdentifier>(deletions);
         // Deleting a depth image also deletes its stencil association, so the recency walk ends first.
         _recencyQueue.CollectNextAtOrBeforeTick(tick - age, deletions, candidates);

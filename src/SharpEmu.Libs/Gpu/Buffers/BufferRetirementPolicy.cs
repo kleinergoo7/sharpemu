@@ -31,8 +31,12 @@ internal sealed class BufferRetirementPolicy
 
         var downloadDirtyBuffers = usedMemory >= _criticalThreshold;
         var minimumAge = downloadDirtyBuffers ? 80UL : 160UL;
+        // Under critical pressure the retirements must keep pace with a streaming title.
+        var maximum = downloadDirtyBuffers
+            ? (int)Math.Min(192UL, 64UL + (usedMemory - _criticalThreshold) / (8UL << 20))
+            : 32;
         plan = new BufferRetirementPlan(
-            tick - Math.Min(minimumAge, tick), downloadDirtyBuffers ? 64 : 32, downloadDirtyBuffers);
+            tick - Math.Min(minimumAge, tick), maximum, downloadDirtyBuffers);
         return true;
     }
 }
