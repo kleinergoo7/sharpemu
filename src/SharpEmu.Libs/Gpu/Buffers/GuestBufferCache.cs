@@ -181,6 +181,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public ulong TotalUsedMemory => _registry.RegisteredBytes;
 
     public int BufferCount => _registry.RegisteredCount;
+    internal int PageOwnerBlockCount => _registry.AllocatedPageOwnerBlocks;
 
     // The stream fast path aligns to this; the presenter raises it to its descriptor alignment.
     public ulong StreamOffsetAlignment { get; set; }

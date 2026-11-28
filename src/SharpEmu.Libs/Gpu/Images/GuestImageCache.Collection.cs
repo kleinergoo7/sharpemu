@@ -272,7 +272,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Hold();
         var page = address >> ImagePageOwnerTable.PageBits;
         InvalidateLookups(page << ImagePageOwnerTable.PageBits, (page + 1) << ImagePageOwnerTable.PageBits);
-        return _pageOwners.Find(page)?.Remove(imageIdentifier) == true;
+        return _pageOwners.Remove(page, imageIdentifier);
     }
 
     internal uint QueryEpoch

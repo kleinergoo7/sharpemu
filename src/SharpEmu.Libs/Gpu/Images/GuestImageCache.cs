@@ -67,6 +67,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     public ulong TotalUsedMemory => _totalUsedMemory;
 
     public int ImageCount => _slots.Count;
+    internal ulong PendingDestroyBytes => (ulong)Math.Max(0, Volatile.Read(ref _pendingDestroyBytes));
 
     // Finishes GPU work, removes every image from the index and its watches, then frees the images.
     public void Shutdown()

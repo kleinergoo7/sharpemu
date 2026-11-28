@@ -172,6 +172,31 @@ public sealed class GuestBufferRegistryTests
     }
 
     [Fact]
+    public void RetirementReclaimsEmptyPageOwnerBlocks()
+    {
+        const ulong BytesPerBlock = 16UL * 1024;
+        using var registry = new GuestBufferRegistry<TestBuffer>(16, BytesPerBlock * 2);
+        var spanning = registry.AllocateBuffer(new TestBuffer(), 0, BytesPerBlock + 16);
+        registry.RegisterBuffer(spanning, 0);
+        Assert.Equal(2, registry.AllocatedPageOwnerBlocks);
+
+        registry.BeginRetirement(spanning);
+        Assert.Equal(0, registry.AllocatedPageOwnerBlocks);
+
+        var first = registry.AllocateBuffer(new TestBuffer(), 0, 16);
+        var second = registry.AllocateBuffer(new TestBuffer(), BytesPerBlock, 16);
+        registry.RegisterBuffer(first, 1);
+        registry.RegisterBuffer(second, 1);
+        Assert.Equal(2, registry.AllocatedPageOwnerBlocks);
+
+        registry.BeginRetirement(first);
+        Assert.Equal(1, registry.AllocatedPageOwnerBlocks);
+        Assert.Equal(second, registry.FindContainingBuffer(BytesPerBlock, 16));
+        registry.BeginRetirement(second);
+        Assert.Equal(0, registry.AllocatedPageOwnerBlocks);
+    }
+
+    [Fact]
     public void DisposalReleasesAllLifetimeStatesExactlyOnce()
     {
         var registry = new GuestBufferRegistry<TestBuffer>(16, 4096);
