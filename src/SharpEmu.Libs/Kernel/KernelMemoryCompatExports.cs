@@ -2962,7 +2962,7 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetDirectMemorySize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = GuestMemoryLayout.DirectBytes;
+        ctx[CpuRegister.Rax] = GuestMemoryLayout.GuestDirectBytes;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -2982,7 +2982,10 @@ public static partial class KernelMemoryCompatExports
         ulong totalAvailable;
         lock (_memoryGate)
         {
-            totalAvailable = _directAllocations.AvailableBytes;
+            var used = GuestMemoryLayout.DirectBytes - Math.Min(GuestMemoryLayout.DirectBytes, _directAllocations.AvailableBytes);
+            totalAvailable = used >= GuestMemoryLayout.GuestDirectBytes
+                ? 0
+                : Math.Min(_directAllocations.AvailableBytes, GuestMemoryLayout.GuestDirectBytes - used);
         }
 
         if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
