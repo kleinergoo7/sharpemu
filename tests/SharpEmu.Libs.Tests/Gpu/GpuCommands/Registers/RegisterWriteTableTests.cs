@@ -513,4 +513,170 @@ public sealed class RegisterWriteTableTests
         Assert.Contains("outside its range", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, TextureGradientControl, 1, 2)).Message);
         Assert.Contains("one value", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, VgtPrimitiveType, 1, 2)).Message);
     }
+
+    [Fact]
+    public void UserConfigWriters_TextureGradientFactorsIsAnIgnoredSkip()
+    {
+        var banks = NewBanks();
+        var previousError = Console.Error;
+        using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            Console.SetError(output);
+
+            // 0x382 is TEXTURE_GRADIENT_FACTORS: ignored on both the packet and table paths.
+            Assert.Equal(1u, WriteUserConfig(banks, TextureGradientFactors, 0x40000040));
+            Assert.Equal(3u, WriteUserConfig(banks, TextureGradientFactors, 0x11, 0x22, 0x33));
+            RegisterWriteTable.WriteUserConfigEntry(banks, TextureGradientFactors, 0x40000040, PacketAddress);
+
+            // 0x383 carries the same value in the versioned Kyty tables: accept loudly too.
+            Assert.Equal(1u, WriteUserConfig(banks, TextureGradientFactorsAlt, 0x40000040));
+            Assert.Equal(1u, WriteUserConfig(banks, TextureGradientControl, 0));
+
+            var report = output.ToString();
+            Assert.Contains("user_config_gradient_skip", report);
+            Assert.Contains("offset=0x0382", report);
+            Assert.Contains("offset=0x0383", report);
+            Assert.Contains("value=0x40000040", report);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // Neighbors outside the ignored span stay fatal with the unsupported offset named.
+        Assert.Contains("unsupported=0x0385", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, 0x385, 1)).Message);
+        Assert.Contains("unsupported=0x037F", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, 0x37F, 1)).Message);
+        Assert.Contains("unsupported=0x0385", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, TextureGradientFactors, 1, 2, 3, 4)).Message);
+    }
+
+    [Fact]
+    public void ShaderWriters_PgmRsrc3VsIsAnIgnoredSkip()
+    {
+        var banks = NewBanks();
+        var previousError = Console.Error;
+        using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            Console.SetError(output);
+
+            // 0x46 is SPI_SHADER_PGM_RSRC3_VS: ignored on both the packet and table paths.
+            Assert.Equal(1u, WriteShader(banks, SpiShaderPgmRsrc3Vs, 0x003F_FFFF));
+            RegisterWriteTable.WriteShaderEntry(banks, SpiShaderPgmRsrc3Vs, 0x003F_FFFF, PacketAddress);
+
+            var report = output.ToString();
+            Assert.Contains("shader_rsrc3_vs_skip", report);
+            Assert.Contains("offset=0x0046", report);
+            Assert.Contains("value=0x003FFFFF", report);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // Neighbors outside the ignored register stay fatal with the unsupported offset named.
+        Assert.Contains("unsupported=0x0045", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0x45, 1)).Message);
+        Assert.Contains("unsupported=0x0045", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0x45, 1, 2)).Message);
+    }
+
+    [Fact]
+    public void ShaderWriters_LateAllocVsIsAnIgnoredSkip()
+    {
+        var banks = NewBanks();
+        var previousError = Console.Error;
+        using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            Console.SetError(output);
+
+            // 0x47 is SPI_SHADER_LATE_ALLOC_VS: ignored on both the packet and table paths.
+            Assert.Equal(1u, WriteShader(banks, SpiShaderLateAllocVs, 0x0000_0002));
+            RegisterWriteTable.WriteShaderEntry(banks, SpiShaderLateAllocVs, 0x0000_0002, PacketAddress);
+
+            var report = output.ToString();
+            Assert.Contains("shader_late_alloc_vs_skip", report);
+            Assert.Contains("offset=0x0047", report);
+            Assert.Contains("value=0x00000002", report);
+
+            // A span starting at the ignored register still stores the modeled neighbor.
+            Assert.Equal(2u, WriteShader(banks, SpiShaderLateAllocVs, 0x0000_0002, 0x2000));
+            Assert.Equal(0x2000ul << 8, banks.Shader.Vertex.LegacyVertexAddress);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // 0x45 has no writer: a span from the unknown head across both ignored
+        // registers stays fatal with the unsupported offset named.
+        Assert.Contains("unsupported=0x0045", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0x45, 1, 2, 3)).Message);
+    }
+
+    [Fact]
+    public void ShaderWriters_PgmRsrc3EsIsAnIgnoredSkip()
+    {
+        var banks = NewBanks();
+        var previousError = Console.Error;
+        using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            Console.SetError(output);
+
+            // 0xC7 is SPI_SHADER_PGM_RSRC3_ES: ignored on both the packet and table paths.
+            Assert.Equal(1u, WriteShader(banks, SpiShaderPgmRsrc3Es, 0x003F_FFFF));
+            RegisterWriteTable.WriteShaderEntry(banks, SpiShaderPgmRsrc3Es, 0x003F_FFFF, PacketAddress);
+
+            var report = output.ToString();
+            Assert.Contains("shader_rsrc3_es_skip", report);
+            Assert.Contains("offset=0x00C7", report);
+            Assert.Contains("value=0x003FFFFF", report);
+
+            // A span starting at the ignored register still stores the modeled neighbor.
+            Assert.Equal(2u, WriteShader(banks, SpiShaderPgmRsrc3Es, 0x003F_FFFF, 0x2000));
+            Assert.Equal(0x2000ul << 8, banks.Shader.Vertex.ExportAddress);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // 0xC6 has no writer while 0xC8 is the modeled PGM_LO_ES: a span starting at
+        // the unknown head stays fatal with the unsupported offset named.
+        Assert.Contains("unsupported=0x00C6", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0xC6, 1)).Message);
+        Assert.Contains("unsupported=0x00C6", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0xC6, 1, 2)).Message);
+    }
+
+    [Fact]
+    public void ShaderWriters_PgmRsrc3LsIsAnIgnoredSkip()
+    {
+        var banks = NewBanks();
+        var previousError = Console.Error;
+        using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            Console.SetError(output);
+
+            // 0x147 is SPI_SHADER_PGM_RSRC3_LS: ignored on both the packet and table paths.
+            Assert.Equal(1u, WriteShader(banks, SpiShaderPgmRsrc3Ls, 0x003F_FFFF));
+            RegisterWriteTable.WriteShaderEntry(banks, SpiShaderPgmRsrc3Ls, 0x003F_FFFF, PacketAddress);
+
+            var report = output.ToString();
+            Assert.Contains("shader_rsrc3_ls_skip", report);
+            Assert.Contains("offset=0x0147", report);
+            Assert.Contains("value=0x003FFFFF", report);
+
+            // A span starting at the ignored register still stores the modeled neighbor.
+            Assert.Equal(2u, WriteShader(banks, SpiShaderPgmRsrc3Ls, 0x003F_FFFF, 0x2000));
+            Assert.Equal(0x2000ul << 8, banks.Shader.Vertex.LocalAddress);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        // 0x146 has no writer while 0x148 is the modeled PGM_LO_LS: a span starting at
+        // the unknown head stays fatal with the unsupported offset named.
+        Assert.Contains("unsupported=0x0146", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0x146, 1)).Message);
+        Assert.Contains("unsupported=0x0146", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, 0x146, 1, 2)).Message);
+    }
 }
