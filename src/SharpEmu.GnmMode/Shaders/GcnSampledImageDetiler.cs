@@ -14,8 +14,9 @@ using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.GnmMode.Shaders;
 
-// A PS4-only bridge for GCN thin-1D microtiles. AGC's linear texture cache
-// must see the result in guest-backed memory, not an ordinary private mapping.
+// A PS4-only bridge for GCN thin-1D and thin-2D (macrotiled) surfaces. AGC's
+// linear texture cache must see the result in guest-backed memory, not an
+// ordinary private mapping.
 internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulong?> allocate)
 {
     private const int MaxTextureBytes = 64 * 1024 * 1024;
@@ -25,6 +26,14 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private const int SampleCount = 16;
     private const int SampleBytes = 64;
     private const int MaxVerifyInterval = 16;
+
+    // GB_MACROTILE_MODE LUT for tile 14 (Thin2DThin): one sample, pipe config
+    // P8_32x32_16x16, bank width 1, 256-byte pipe interleave. The index is the
+    // log2 of the single-sample microtile (64 * bytes per element).
+    private static ReadOnlySpan<byte> MacroBankHeights => [4, 2, 1, 1, 1];
+    private static ReadOnlySpan<byte> MacroBanks => [16, 16, 16, 16, 8];
+    private static ReadOnlySpan<byte> MacroAspects => [4, 2, 2, 2, 1];
+
     private static readonly ConcurrentDictionary<ulong, byte> SynchronizedSources = new();
     private static long _synchronized;
     private static long _epoch;
@@ -38,7 +47,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private ulong _reservedBytes;
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
-        bool Pow2, GuestPixelFormat Format, bool Thick);
+        bool Pow2, GuestPixelFormat Format, bool Thick, bool Macro);
 
     private readonly record struct Shadow(ulong Address, ulong Sample, ulong Content, long Epoch, long Verified, int Interval);
 
@@ -54,13 +63,17 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         failure = "";
         // A GCN T# base is encoded in 256-byte units across W0 and W1[5:0].
         var baseAddress = ((ulong)words[0] | ((ulong)words[1] & 63) << 32) << 8;
+        var tile = (words[3] >> 20) & 31;
+        var macro = tile == 14;
         if (baseAddress == 0)
         {
-            failure = $"gcn-tile13-invalid-footprint:width={width},pitch={pitch},layers={layers},levels={levels}";
+            failure = macro
+                ? $"gcn-tile14-invalid-address:width={width},pitch={pitch},layers={layers},levels={levels}"
+                : $"gcn-tile13-invalid-footprint:width={width},pitch={pitch},layers={layers},levels={levels}";
             return false;
         }
         var key = new ShadowKey(baseAddress, width, height, pitch, layers, sourceLayers == 0 ? layers : sourceLayers, levels, pow2, format,
-            ((words[3] >> 20) & 31) == 19);
+            tile == 19, macro);
         var geometry = GeometryOf(key);
         if (geometry.Failure is { } invalid)
         {
@@ -190,7 +203,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     }
 
     private Geometry GeometryOf(in ShadowKey key) => _geometries.GetOrAdd(
-        new GeometryKey(key.Width, key.Height, key.Pitch, key.Layers, key.SourceLayers, key.Levels, key.Pow2, key.Format, key.Thick), BuildGeometry);
+        new GeometryKey(key.Width, key.Height, key.Pitch, key.Layers, key.SourceLayers, key.Levels, key.Pow2, key.Format, key.Thick, key.Macro), BuildGeometry);
 
     private bool Resolve(ShadowKey key, Geometry geometry, out ulong destination, out string failure, ulong preparedAddress = 0)
     {
@@ -281,8 +294,19 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         var detileStart = GnmImageProfile.Start();
         var linear = new byte[(int)destBytes];
         var tileElements = key.Thick ? 256u : 64u;
-        foreach (var transfer in geometry.Transfers)
+        uint macroBankHeight = 0, macroBanks = 0, macroAspect = 0;
+        if (key.Macro)
         {
+            var macroIndex = BitOperations.Log2(elementBytes);
+            macroBankHeight = MacroBankHeights[macroIndex];
+            macroBanks = MacroBanks[macroIndex];
+            macroAspect = MacroAspects[macroIndex];
+        }
+        for (var index = 0; index < geometry.Transfers.Length; index++)
+        {
+            var transfer = geometry.Transfers[index];
+            var layer = (uint)(index % key.Layers);
+            var macroLevel = (geometry.MacroLevelMask & (1u << (index / (int)key.Layers))) != 0;
             // BC addressing counts 4x4 blocks, not individual texels. Thin microtiles
             // contain 8x8 elements in Morton order, independently of element size.
             for (var y = 0u; y < transfer.Height; y++)
@@ -301,10 +325,17 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
                     };
                     morton = low | ((z & 2) << 4) | ((x & 4) << 4) | ((y & 4) << 5);
                 }
-                var tile = (ulong)(y >> 3) * (transfer.TiledWidth >> 3) + (x >> 3);
-                var from = (int)(transfer.TiledOffset + (tile * tileElements + morton) * elementBytes);
+                ulong from;
+                if (macroLevel)
+                    from = transfer.TiledOffset + Thin2DThinAddress(transfer, x, y, layer, elementBytes,
+                        macroBankHeight, macroBanks, macroAspect);
+                else
+                {
+                    var tile = (ulong)(y >> 3) * (transfer.TiledWidth >> 3) + (x >> 3);
+                    from = transfer.TiledOffset + (tile * tileElements + morton) * elementBytes;
+                }
                 var to = (int)(transfer.LinearOffset + ((ulong)y * transfer.Pitch + x) * elementBytes);
-                source.Slice(from, (int)elementBytes).CopyTo(linear.AsSpan(to, (int)elementBytes));
+                source.Slice((int)from, (int)elementBytes).CopyTo(linear.AsSpan(to, (int)elementBytes));
             }
         }
         GnmImageProfile.CpuDetiled(detileStart);
@@ -313,18 +344,18 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     }
 
     private readonly record struct GeometryKey(uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels, bool Pow2,
-        GuestPixelFormat Format, bool Thick);
+        GuestPixelFormat Format, bool Thick, bool Macro);
 
     private sealed record Geometry(ulong SourceBytes, ulong DestinationBytes, TileTransfer[] Transfers, uint ElementBytes,
-        string? Failure);
+        uint MacroLevelMask, string? Failure);
 
     private readonly ConcurrentDictionary<GeometryKey, Geometry> _geometries = new();
 
-    private static Geometry Invalid(string failure) => new(0, 0, [], 0, failure);
+    private static Geometry Invalid(string failure) => new(0, 0, [], 0, 0, failure);
 
     private static Geometry BuildGeometry(GeometryKey geometryKey)
     {
-        var (width, height, pitch, layers, sourceLayers, levels, pow2, format, thick) = geometryKey;
+        var (width, height, pitch, layers, sourceLayers, levels, pow2, format, thick, macro) = geometryKey;
         if (!TileGeometry.TryGetElementLayout(format, out var element))
             return Invalid($"gcn-tile13-unsupported-format:{format}");
         if (width == 0 || height == 0 || pitch < width || layers == 0 || sourceLayers < layers ||
@@ -332,13 +363,28 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             return Invalid($"gcn-tile13-invalid-footprint:width={width},pitch={pitch},layers={layers},levels={levels}");
         if (thick && (levels != 1 || element.TexelWidth != 1 || element.TexelHeight != 1 || element.Bytes is not (1 or 2 or 4 or 8 or 16)))
             return Invalid($"gcn-tile19-unsupported-footprint:format={format},levels={levels}");
+        if (macro && !BitOperations.IsPow2(element.Bytes))
+            return Invalid($"gcn-tile14-unsupported-footprint:format={format},levels={levels}");
         if (thick)
             sourceLayers = (sourceLayers + 3) & ~3u;
+
+        // Thin2DThin is macrotiled: level 0 always uses whole macro tiles and a
+        // smaller level only does so once it reaches one macro tile in both axes.
+        uint macroWidth = 0, macroHeight = 0, bankHeight = 0, banks = 0;
+        if (macro)
+        {
+            var index = BitOperations.Log2(element.Bytes);
+            bankHeight = MacroBankHeights[index];
+            banks = MacroBanks[index];
+            macroWidth = 8u * 8u * MacroAspects[index];
+            macroHeight = 8u * bankHeight * banks / MacroAspects[index];
+        }
 
         Span<ulong> sourceOffsets = stackalloc ulong[(int)levels];
         Span<uint> sourcePitches = stackalloc uint[(int)levels];
         Span<uint> sourceHeights = stackalloc uint[(int)levels];
         var sourceBytes = 0UL;
+        var macroLevelMask = 0u;
         for (var level = 0; level < levels; level++)
         {
             var levelPitch = Math.Max(((pitch >> level) + element.TexelWidth - 1) / element.TexelWidth, 1);
@@ -350,8 +396,17 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             }
             var alignedPitch = (levelPitch + 7) & ~7u;
             var alignedHeight = (levelHeight + 7) & ~7u;
-            while ((ulong)alignedPitch * alignedHeight * element.Bytes * (thick ? 4u : 1u) % 256 != 0)
-                alignedPitch += 8;
+            if (macro && (level == 0 || levelPitch >= macroWidth && levelHeight >= macroHeight))
+            {
+                alignedPitch = (levelPitch + macroWidth - 1) & ~(macroWidth - 1);
+                alignedHeight = (levelHeight + macroHeight - 1) & ~(macroHeight - 1);
+                macroLevelMask |= 1u << level;
+            }
+            else
+            {
+                while ((ulong)alignedPitch * alignedHeight * element.Bytes * (thick ? 4u : 1u) % 256 != 0)
+                    alignedPitch += 8;
+            }
             sourceOffsets[level] = sourceBytes;
             sourcePitches[level] = alignedPitch;
             sourceHeights[level] = alignedHeight;
@@ -377,12 +432,15 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             if (targetPitch < levelWidth || (ulong)targetPitch * levelRows * element.Bytes != spans[level].Size)
                 return Invalid($"gcn-tile13-linear-layout-mismatch:level={level},pitch={targetPitch},rows={levelRows},size={spans[level].Size}");
             var sliceBytes = (ulong)sourcePitches[level] * sourceHeights[level] * element.Bytes;
+            var macroLevel = (macroLevelMask & (1u << level)) != 0;
             for (var layer = 0u; layer < layers; layer++)
                 transfers[level * layers + layer] = new TileTransfer
                 {
                     Kind = TileBlockKind.GcnThin1D,
                     BytesPerElement = element.Bytes,
-                    TiledOffset = sourceOffsets[level] + (thick ? layer & ~3u : layer) * sliceBytes,
+                    // The macro address equation already leaps one whole slice
+                    // per array index; only micro levels add a raw slice stride.
+                    TiledOffset = sourceOffsets[level] + (thick ? layer & ~3u : macroLevel ? 0u : layer) * sliceBytes,
                     TiledSize = sliceBytes * (thick ? 4u : 1u),
                     LinearOffset = spans[level].Offset + (ulong)layer * total.Size,
                     LinearSize = spans[level].Size,
@@ -395,7 +453,54 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
                     SurfaceZ = thick ? layer & 3u : 0,
                 };
         }
-        return new Geometry(sourceBytes, destBytes, transfers, element.Bytes, null);
+        return new Geometry(sourceBytes, destBytes, transfers, element.Bytes, macroLevelMask, null);
+    }
+
+    private static uint BitAt(uint value, int index) => (value >> index) & 1u;
+
+    // One element of a Thin2DThin macro tile. The low 8 bits hold the 8x8
+    // microtile element, the next three the pipe, the next bankBits the bank
+    // (rotated per array slice), and the remaining bits the offset above the
+    // pipe interleave. Tile split is never reached for one-sample thin modes:
+    // 64 * bytes <= min(1024, max(256, 2 * 64 * bytes)) for bytes 1..16.
+    private static ulong Thin2DThinAddress(in TileTransfer transfer, uint x, uint y, uint slice,
+        uint bytes, uint bankHeight, uint banks, uint aspect)
+    {
+        var microBytes = 64u * bytes;
+        var macroPitch = 8u * 8u * aspect;
+        var macroHeight = 8u * bankHeight * banks / aspect;
+        var macroTileBytes = (ulong)microBytes * (macroPitch / 8u) * (macroHeight / 8u) / (8u * banks);
+        var macroTilesPerRow = transfer.TiledWidth / macroPitch;
+        var macroOffset = ((ulong)(y / macroHeight) * macroTilesPerRow + x / macroPitch) * macroTileBytes;
+        var sliceBytes = (ulong)macroTilesPerRow * (transfer.TiledHeight / macroHeight) * macroTileBytes;
+        var morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+            ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+        var total = sliceBytes * slice + macroOffset + (ulong)morton * bytes +
+            (ulong)((y / 8u) % bankHeight) * microBytes;
+
+        var tx = x / 8u;
+        var ty = y / 8u;
+        var pipe = (BitAt(tx, 0) ^ BitAt(ty, 0) ^ BitAt(tx, 1)) |
+            ((BitAt(tx, 1) ^ BitAt(ty, 1)) << 1) |
+            ((BitAt(tx, 2) ^ BitAt(ty, 2)) << 2);
+        var bx = x / (8u * 8u);
+        var by = y / 8u / bankHeight;
+        uint bank = banks switch
+        {
+            16 => (BitAt(bx, 0) ^ BitAt(by, 3)) |
+                  ((BitAt(bx, 1) ^ BitAt(by, 2) ^ BitAt(by, 3)) << 1) |
+                  ((BitAt(bx, 2) ^ BitAt(by, 1)) << 2) |
+                  ((BitAt(bx, 3) ^ BitAt(by, 0)) << 3),
+            8 => (BitAt(bx, 0) ^ BitAt(by, 2)) |
+                 ((BitAt(bx, 1) ^ BitAt(by, 1) ^ BitAt(by, 2)) << 1) |
+                 ((BitAt(bx, 2) ^ BitAt(by, 0)) << 2),
+            4 => (BitAt(bx, 0) ^ BitAt(by, 1)) | ((BitAt(bx, 1) ^ BitAt(by, 0)) << 1),
+            _ => BitAt(bx, 0) ^ BitAt(by, 0),
+        };
+        bank ^= ((banks / 2u) - 1u) * slice;
+        bank &= banks - 1u;
+        return (total & 0xFFu) | ((ulong)pipe << 8) | ((ulong)bank << 11) |
+            ((total >> 8) << (11 + (int)BitOperations.Log2(banks)));
     }
 
     private bool StoreShadow(ShadowKey key, ulong sample, ulong content, long epoch, ulong destBytes, byte[] linear,
@@ -450,7 +555,10 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private bool TryDetileOnGpu(ShadowKey key, Geometry geometry, out ulong destination, ulong preparedAddress = 0)
     {
         destination = 0;
-        if (key.Thick || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
+        // The GPU tiler only carries the microtile block shapes; Thin2DThin's
+        // macro bank/pipe equation is CPU-side only, so the normal CPU fallback
+        // (including the GPU-write readback path) handles it.
+        if (key.Thick || key.Macro || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
             return false;
         ulong address;
         lock (_gate)
