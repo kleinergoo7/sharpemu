@@ -20,6 +20,21 @@ internal sealed class DirectMemoryAllocationMap
 
     public ulong AvailableBytes { get; private set; }
 
+    // Free bytes below `limit`, for the guest-visible portion of the pool.
+    public ulong AvailableBelow(ulong limit)
+    {
+        ulong total = 0;
+        foreach (var entry in _freeRanges)
+        {
+            if (entry.Key >= limit)
+                break;
+            var end = System.Math.Min(entry.Key + entry.Value, limit);
+            if (end > entry.Key)
+                total += end - entry.Key;
+        }
+        return total;
+    }
+
     public void Reset()
     {
         _allocations.Clear();

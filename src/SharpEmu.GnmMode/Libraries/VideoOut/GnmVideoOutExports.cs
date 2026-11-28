@@ -59,6 +59,7 @@ public static class GnmVideoOutExports
             _registeredSources.Clear();
             _displayTargets.Clear();
         }
+        TrackedShadowOffsets.Clear();
         GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
     }
 
@@ -156,7 +157,8 @@ public static class GnmVideoOutExports
                         _displayTargets[destination] = target;
                 }
             }
-            GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
+            TrackedShadowOffsets.Clear();
+        GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
         }
         var originalAttribute = context[CpuRegister.R8];
         if (!context.TryReadUInt32(originalAttribute, out var originalFormat))
@@ -202,19 +204,22 @@ public static class GnmVideoOutExports
         return normalized != 0;
     }
 
-    // Tracked shadows are emulator-owned: they live above the guest-visible direct budget so
-    // their fragmentation can never starve a guest allocation, and releases must use the
-    // physical offset (the mapped address is not a valid direct-memory offset).
+    // Tracked shadows are emulator-owned: they prefer the region above the guest-visible
+    // direct budget (falling back below it only when that band is full), and releases must
+    // use the physical offset (the mapped address is not a valid direct-memory offset).
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, (ulong Offset, ulong Length)> TrackedShadowOffsets = new();
 
     internal static bool TryReleaseTrackedShadow(CpuContext context, ulong address, ulong size)
     {
-        if (!TrackedShadowOffsets.TryRemove(address, out var tracked))
+        if (!TrackedShadowOffsets.TryGetValue(address, out var tracked))
             return false;
         var proxy = new CpuContext(context.Memory, context.TargetGeneration);
         proxy[CpuRegister.Rdi] = tracked.Offset;
         proxy[CpuRegister.Rsi] = tracked.Length;
-        return KernelMemoryCompatExports.KernelReleaseDirectMemory(proxy) == 0;
+        if (KernelMemoryCompatExports.KernelCheckedReleaseDirectMemory(proxy) != 0)
+            return false;
+        TrackedShadowOffsets.TryRemove(address, out _);
+        return true;
     }
 
     internal static bool TryAllocateTrackedShadow(CpuContext context, ulong size, out ulong address)
@@ -232,10 +237,10 @@ public static class GnmVideoOutExports
         proxy[CpuRegister.R8] = 0;
         proxy[CpuRegister.R9] = SyntheticPointerAddress;
         address = 0;
-        var allocated = KernelMemoryCompatExports.KernelAllocateDirectMemory(proxy);
+        var allocated = KernelMemoryCompatExports.AllocateDirectMemoryInternal(proxy);
         if (allocated != 0)
         {
-            // Fall back to the main allocator when the reserved region is full.
+            // Fall back to the main allocator when the full-range request is refused.
             pointer.Value = 0;
             proxy[CpuRegister.Rdi] = length;
             proxy[CpuRegister.Rsi] = 0x10000;

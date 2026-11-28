@@ -3040,6 +3040,29 @@ public static partial class KernelMemoryCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // Emulator-owned allocations may use the whole pool; guest exports stay inside the
+    // reported hardware budget so internal memory can never fragment a guest request.
+    internal static int AllocateDirectMemoryInternal(CpuContext ctx)
+    {
+        var length = ctx[CpuRegister.Rdx];
+        var alignment = ctx[CpuRegister.Rcx];
+        var memoryType = unchecked((int)ctx[CpuRegister.R8]);
+        var outAddress = ctx[CpuRegister.R9];
+        if (length == 0 || outAddress == 0 || alignment == 0)
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        ulong aligned;
+        lock (_memoryGate)
+        {
+            _ = ResolveBackingSpace(ctx);
+            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.DirectBytes, length, alignment,
+                    memoryType, GuestMemoryLayout.DirectBytes, out aligned))
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
+        }
+        return ctx.TryWriteUInt64(outAddress, aligned)
+            ? (int)OrbisGen2Result.ORBIS_GEN2_OK
+            : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
+
     [SysAbiExport(
         Nid = "C0f7TJcbfac",
         ExportName = "sceKernelAvailableDirectMemorySize",
@@ -3056,10 +3079,7 @@ public static partial class KernelMemoryCompatExports
         ulong totalAvailable;
         lock (_memoryGate)
         {
-            var used = GuestMemoryLayout.DirectBytes - Math.Min(GuestMemoryLayout.DirectBytes, _directAllocations.AvailableBytes);
-            totalAvailable = used >= GuestMemoryLayout.GuestDirectBytes
-                ? 0
-                : Math.Min(_directAllocations.AvailableBytes, GuestMemoryLayout.GuestDirectBytes - used);
+            totalAvailable = _directAllocations.AvailableBelow(GuestMemoryLayout.GuestDirectBytes);
         }
 
         if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
@@ -3085,7 +3105,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             var searchStart = (ulong)searchStartRaw;
-            var searchEnd = Math.Min((ulong)searchEndRaw, GuestMemoryLayout.DirectBytes);
+            var searchEnd = Math.Min((ulong)searchEndRaw, GuestMemoryLayout.GuestDirectBytes);
             if (searchStart >= searchEnd)
             {
                 return MemoryNoSpace;
@@ -3207,7 +3227,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var limit = GuestMemoryLayout.DirectBytes;
+        var limit = GuestMemoryLayout.GuestDirectBytes;
         ulong searchStart;
         ulong searchEnd;
 
@@ -3316,8 +3336,8 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.DirectBytes, length,
-                    effectiveAlignment, memoryType, GuestMemoryLayout.DirectBytes, out aligned))
+            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.GuestDirectBytes, length,
+                    effectiveAlignment, memoryType, GuestMemoryLayout.GuestDirectBytes, out aligned))
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         }
 
