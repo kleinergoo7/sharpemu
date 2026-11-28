@@ -1823,7 +1823,8 @@ public static partial class VideoOutExports
             $"gc_pause_ms={(after.Pause - before.Pause).TotalMilliseconds:F1} " +
             $"flip_waits={after.FlipCount - before.FlipCount}/{Milliseconds(after.FlipTicks - before.FlipTicks):F1}ms " +
             $"render_reads={after.ReadCount - before.ReadCount}/{Milliseconds(after.ReadTicks - before.ReadTicks):F1}ms " +
-            $"read_kinds={(kinds.Count == 0 ? "none" : string.Join(",", kinds))} slowest_read={slowest}"));
+            $"read_kinds={(kinds.Count == 0 ? "none" : string.Join(",", kinds))} slowest_read={slowest} " +
+            $"round_trips={VulkanVideoPresenter.TakeRoundTrips()}"));
     }
 
     private static string TakeRelaxedWaits()
