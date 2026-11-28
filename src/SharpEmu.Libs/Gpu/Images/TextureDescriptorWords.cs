@@ -68,6 +68,15 @@ public readonly struct TextureDescriptorWords
 
     public uint MinLodWarning => (Fields[5] >> 8) & 0xFFF;
 
+    // GCN normalization drops the tile index and descriptor pitch when it rewrites a
+    // linear-repacked texture. Word 5 bits 0-3 (AGC array pitch) and 8-19 (GCN min-LOD
+    // warning) are unused by the request builder and carry the guest row stride instead;
+    // bit 20 marks the value present. Without this a sampler whose address is used by two
+    // tile views cannot tell their strides apart.
+    public bool HasLinearPitch => ((Fields[5] >> 20) & 0x1) == 1;
+
+    public uint LinearPitch => ((((Fields[5] >> 8) & 0xFFF) | ((Fields[5] & 0xF) << 12)) + 1);
+
     public bool MipStatsEnabled => ((Fields[5] >> 25) & 0x1) == 1;
 
     public uint MipStatsSlot => (Fields[6] >> 0) & 0xFF;
