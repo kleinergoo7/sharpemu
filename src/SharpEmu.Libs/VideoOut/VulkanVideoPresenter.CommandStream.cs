@@ -64,14 +64,32 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
-    public static IdleOutcome SubmitDone(ICpuMemory memory) =>
-        Volatile.Read(ref _presenterStartupFailure) is not null ? IdleOutcome.Failed :
-        HostSessionControl.IsShutdownRequested || Volatile.Read(ref _closed) || Volatile.Read(ref _presenterCloseRequested) ? IdleOutcome.Cancelled :
-        TryGetActivePresenter(out var presenter)
-            ? presenter.CommandStream.Done()
-            : TestCommandStreamFactory?.Invoke(memory) is { } testStream
-                ? testStream.Done()
-                : IdleOutcome.Completed;
+    public static IdleOutcome SubmitDone(ICpuMemory memory)
+    {
+        if (Volatile.Read(ref _presenterStartupFailure) is not null)
+        {
+            return IdleOutcome.Failed;
+        }
+        if (HostSessionControl.IsShutdownRequested || Volatile.Read(ref _closed) || Volatile.Read(ref _presenterCloseRequested))
+        {
+            return IdleOutcome.Cancelled;
+        }
+        if (TryGetActivePresenter(out var presenter))
+        {
+            if (presenter.DeviceLost)
+            {
+                return IdleOutcome.Cancelled;
+            }
+
+            var outcome = presenter.CommandStream.Done();
+            // Loss may be marked while Done waits; do not expose the queue's internal Failed outcome to the guest.
+            return presenter.DeviceLost ? IdleOutcome.Cancelled : outcome;
+        }
+
+        return TestCommandStreamFactory?.Invoke(memory) is { } testStream
+            ? testStream.Done()
+            : IdleOutcome.Completed;
+    }
 
     public static void RunAfterPendingCommandStreams(Action work)
     {

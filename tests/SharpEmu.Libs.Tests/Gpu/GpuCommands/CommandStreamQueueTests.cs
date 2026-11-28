@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers;
+using System.Reflection;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 
@@ -31,6 +33,30 @@ public sealed class CommandStreamQueueTests
     {
         var host = new RecordingCommandStreamHost();
         return (host, new CommandStreamQueue(host));
+    }
+
+    // A pooled captured command buffer, as the real graphics submit path hands to the queue.
+    private static SubmittedCommandBuffer PooledBytes(uint dwordCount, object? snapshots = null)
+    {
+        var length = checked((int)dwordCount * sizeof(uint));
+        var bytes = ArrayPool<byte>.Shared.Rent(length);
+        return new SubmittedCommandBuffer(bytes, snapshots) { Length = length, Pooled = true };
+    }
+
+    // Pooled bytes pre-filled with encoded packets, so a drain actually interprets them.
+    private static SubmittedCommandBuffer PooledWords(params uint[][] packets)
+    {
+        var words = StreamRunner.Concat(packets);
+        var buffer = PooledBytes((uint)words.Length);
+        Buffer.BlockCopy(words, 0, buffer.Commands, 0, words.Length * sizeof(uint));
+        return buffer;
+    }
+
+    private static List<CommandSubmission> QueuedSubmissions(CommandStreamQueue queue, int queueId)
+    {
+        var field = typeof(CommandStreamQueue).GetField("_queues", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var queues = (LinkedList<CommandSubmission>[])field.GetValue(queue)!;
+        return [.. queues[queueId]];
     }
 
     private static void Enqueue(RecordingCommandStreamHost host, CommandStreamQueue queue, ulong address, ulong submissionId, params uint[][] packets)
@@ -508,6 +534,174 @@ public sealed class CommandStreamQueueTests
         host.WriteDword(Label, 1);
         Assert.Equal(IdleOutcome.Completed, await drain.WaitAsync(TimeSpan.FromSeconds(3)));
         Assert.Equal(9u, queue.GetInterpreter(0).InstanceCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KnownDeviceLoss_DropsSubmissionsWithoutFatalAndRateLimitsDiagnostics(bool stopped)
+    {
+        var (host, queue) = NewQueue();
+        if (stopped)
+        {
+            queue.Fail();
+        }
+        host.DeviceLost = true;
+        var previousErrorWriter = Console.Error;
+        using var diagnostics = new StringWriter();
+        try
+        {
+            Console.SetError(diagnostics);
+            for (var index = 0; index < 4; index++)
+            {
+                // Pooled captured bytes exercise the release on the immediate loss-drop path.
+                queue.EnqueueGraphics(Graphics, 2, (ulong)index + 1, PooledBytes(2));
+                queue.EnqueueCompute(GpuCommandInterpreter.ComputeQueueBase, Compute, 2, (ulong)index + 5, null);
+            }
+        }
+        finally
+        {
+            Console.SetError(previousErrorWriter);
+        }
+
+        Assert.Empty(host.FatalMessages);
+        Assert.Equal(0, queue.PendingSubmissionCount);
+        Assert.False(queue.HasPending);
+        Assert.Equal(0UL, queue.SubmissionsStarted);
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+        Assert.Equal(stopped ? IdleOutcome.Failed : IdleOutcome.Completed, queue.WaitForIdle());
+        var diagnostic = Assert.Single(diagnostics.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("Dropping command stream submission after device loss", diagnostic);
+        Assert.Contains("kind=Graphics", diagnostic);
+        Assert.Contains("queue=0", diagnostic);
+        Assert.Contains($"address=0x{Graphics:X16}", diagnostic);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StoppedQueueWithoutDeviceLoss_PreservesFatalAndCancellationBehavior(bool failed)
+    {
+        var (host, queue) = NewQueue();
+        if (failed)
+        {
+            queue.Fail();
+            var exception = Assert.Throws<CommandStreamFatalException>(() => queue.EnqueueGraphics(Graphics, 2, 1, null));
+            Assert.Contains("no longer accepts", exception.Message);
+            Assert.Equal(exception.Message, Assert.Single(host.FatalMessages));
+        }
+        else
+        {
+            queue.StopAccepting();
+            Assert.Throws<OperationCanceledException>(() => queue.EnqueueGraphics(Graphics, 2, 1, null));
+            Assert.Empty(host.FatalMessages);
+        }
+    }
+
+    [Fact]
+    public void DiscardAll_ReleasesQueuedPooledBytesWithoutConsumingComputeCompletion()
+    {
+        var (host, queue) = NewQueue();
+        var consumed = false;
+        queue.EnqueueGraphics(Graphics, 2, 1, PooledBytes(2));
+        queue.EnqueueCompute(GpuCommandInterpreter.ComputeQueueBase, Compute, 2, 2,
+            PooledBytes(2, new CommandStreamCompletion(() => consumed = true)));
+        var graphics = QueuedSubmissions(queue, 0);
+        var compute = QueuedSubmissions(queue, 1);
+        Assert.Single(graphics);
+        Assert.Single(compute);
+        Assert.False(graphics[0].CommandBytes.IsEmpty);
+        Assert.False(compute[0].CommandBytes.IsEmpty);
+
+        host.DeviceLost = true;
+        var previousErrorWriter = Console.Error;
+        using var diagnostics = new StringWriter();
+        try
+        {
+            Console.SetError(diagnostics);
+            queue.DiscardAll();
+        }
+        finally
+        {
+            Console.SetError(previousErrorWriter);
+        }
+
+        Assert.True(graphics[0].CommandBytes.IsEmpty);
+        Assert.True(compute[0].CommandBytes.IsEmpty);
+        // A dropped compute ring must not advance its read pointer: no commands ran.
+        Assert.False(consumed);
+        Assert.Empty(host.FatalMessages);
+        Assert.False(queue.HasPending);
+    }
+
+    [Fact]
+    public void DrainForShutdown_CancelBlockedReleasesDroppedPooledBytes()
+    {
+        var (host, queue) = NewQueue();
+        host.WriteDword(Label, 0);
+        queue.EnqueueGraphics(Graphics, 9, 1, PooledWords(WaitEqual(Label, 1), CreateInstanceCountPacket(9)));
+        queue.EnqueueGraphics(Graphics + 0x100, 2, 2, PooledWords(CreateInstanceCountPacket(4)));
+        var dropped = QueuedSubmissions(queue, 0);
+        Assert.Equal(2, dropped.Count);
+        queue.StopAccepting();
+
+        Assert.Equal(IdleOutcome.Cancelled, queue.DrainForShutdown(cancelBlockedOnNoProgress: true));
+
+        Assert.True(dropped[0].CommandBytes.IsEmpty);
+        Assert.True(dropped[1].CommandBytes.IsEmpty);
+        Assert.False(queue.HasPending);
+    }
+
+    [Fact]
+    public async Task Done_UnderDeviceLoss_DoesNotQueueBoundaryOrWait()
+    {
+        var (host, queue) = NewQueue();
+        host.DeviceLost = true;
+        var previousErrorWriter = Console.Error;
+        using var diagnostics = new StringWriter();
+        IdleOutcome outcome;
+        try
+        {
+            Console.SetError(diagnostics);
+            outcome = await Task.Run(queue.Done).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            Console.SetError(previousErrorWriter);
+        }
+
+        Assert.Equal(IdleOutcome.Completed, outcome);
+        Assert.Equal(0, queue.FrameNumber); // no boundary was accepted, so no frame completed
+        Assert.False(queue.HasPending);
+        Assert.Equal(0UL, queue.SubmissionsStarted);
+    }
+
+    [Fact]
+    public void KnownDeviceLossAfterStopAccepting_DropsWithoutCancellationOrFatal()
+    {
+        var (host, queue) = NewQueue();
+        queue.StopAccepting();
+        host.DeviceLost = true;
+        var previousErrorWriter = Console.Error;
+        using var diagnostics = new StringWriter();
+        try
+        {
+            Console.SetError(diagnostics);
+            // Loss is checked before admission state: neither OperationCanceled nor Fatal.
+            queue.EnqueueGraphics(Graphics, 2, 1, PooledBytes(2));
+            queue.EnqueueCompute(GpuCommandInterpreter.ComputeQueueBase, Compute, 2, 2, PooledBytes(2));
+        }
+        finally
+        {
+            Console.SetError(previousErrorWriter);
+        }
+
+        Assert.Empty(host.FatalMessages);
+        Assert.Equal(0, queue.PendingSubmissionCount);
+        Assert.False(queue.HasPending);
+        Assert.Equal(0UL, queue.SubmissionsStarted);
+        Assert.Equal(IdleOutcome.Completed, queue.WaitForIdle());
+        Assert.Contains("Dropping command stream submission after device loss", diagnostics.ToString());
     }
 
     [Fact]

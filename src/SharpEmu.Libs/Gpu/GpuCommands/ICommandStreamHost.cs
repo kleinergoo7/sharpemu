@@ -103,6 +103,9 @@ public interface ICommandStreamHost
 {
     ICpuMemory Memory { get; }
 
+    // Known logical-device loss is not a command-stream invariant failure; new work can be dropped.
+    bool DeviceLost => false;
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;

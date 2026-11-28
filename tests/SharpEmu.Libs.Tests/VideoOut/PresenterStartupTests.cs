@@ -4,6 +4,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -50,11 +51,16 @@ public sealed class PresenterStartupTests
             }
         }
 
-        public void Publish(CommandStreamQueue queue)
+        public void Publish(CommandStreamQueue queue, bool deviceLost = false, SubmissionScheduler? scheduler = null)
         {
             var type = PresenterType.GetNestedType("Presenter", BindingFlags.NonPublic)!;
             var presenter = RuntimeHelpers.GetUninitializedObject(type);
             type.GetField("_commandStream", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(presenter, queue);
+            type.GetField("_deviceLost", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(presenter, deviceLost);
+            if (scheduler is not null)
+            {
+                type.GetField("_scheduler", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(presenter, scheduler);
+            }
             Set("_activePresenter", presenter);
         }
 
@@ -161,6 +167,23 @@ public sealed class PresenterStartupTests
             VulkanVideoPresenter.SubmitCommandStream(memory, 0, 0x1000, 2, 1, null));
         Assert.Same(failure, exception.InnerException);
         Assert.Equal(IdleOutcome.Failed, VulkanVideoPresenter.SubmitDone(memory));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void KnownDeviceLossCancelsSubmitDone(bool presenterLost, bool schedulerLost)
+    {
+        var memory = new FakeCpuMemory(0x1000, 0x100);
+        using var state = new StartupState();
+        var queue = new CommandStreamQueue(new RecordingCommandStreamHost());
+        var scheduler = RuntimeHelpers.GetUninitializedObject(typeof(SubmissionScheduler));
+        typeof(SubmissionScheduler).GetField("_deviceLost", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(scheduler, schedulerLost);
+        state.Publish(queue, presenterLost, (SubmissionScheduler)scheduler);
+
+        Assert.Equal(IdleOutcome.Cancelled, VulkanVideoPresenter.SubmitDone(memory));
+        Assert.False(queue.HasPending);
     }
 
     [Fact]

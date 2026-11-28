@@ -39,7 +39,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            _deviceLost = true;
+            Volatile.Write(ref _deviceLost, true);
             if (!_deviceLostLogged)
             {
                 _deviceLostLogged = true;
