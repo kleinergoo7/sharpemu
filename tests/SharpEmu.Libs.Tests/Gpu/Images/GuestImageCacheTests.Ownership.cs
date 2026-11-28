@@ -824,7 +824,7 @@ public sealed partial class GuestImageCacheTests
         var exactId = harness.Acquire(ref exact);
         harness.MarkGpuWritten(exactId);
         Assert.True(harness.Cache.HasGpuDirtyBytes(siblingAddress, 4));
-        Assert.False(harness.Cache.HasGpuDirtyBytes(imageAddress, 4));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 4));
         Assert.True(harness.Image(exactId).IsGpuModified);
 
         harness.Worker.Run(() =>

@@ -327,7 +327,25 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
-        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false)
+        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false) =>
+        ObtainBufferCore(guestAddress, size, isWritten, isTexelBuffer, bufferIdentifier, traceShaderHash, allowStream, requiresDeviceAddress, claimHeld: false);
+
+    // An image GPU write has no buffer obtain of its own. The caller takes the managed write claim
+    // before the image-cache lock; this runs the rest of the written-obtain gates with that claim held.
+    internal void MarkGpuImageWrite(ulong guestAddress, ulong size)
+    {
+        if (!IsValidRange(guestAddress, size))
+        {
+            throw SubmissionScheduler.Fatal($"An image GPU-write range is invalid: address=0x{guestAddress:X16} size=0x{size:X16}.");
+        }
+
+        using var managedWriteClaim = _managedWrites.BeginGpuClaim(guestAddress, size);
+        _ = ObtainBufferCore(guestAddress, size, isWritten: true, isTexelBuffer: false,
+            bufferIdentifier: default, traceShaderHash: 0, allowStream: true, requiresDeviceAddress: false, claimHeld: true);
+    }
+
+    private (GpuBuffer Buffer, ulong Offset) ObtainBufferCore(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer,
+        ResourceSlotIdentifier bufferIdentifier, ulong traceShaderHash, bool allowStream, bool requiresDeviceAddress, bool claimHeld)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -345,7 +363,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         // Admission precedes all tracker/image/backing locks and lasts through GPU ownership publication.
-        using var managedWriteClaim = isWritten ? _managedWrites.BeginGpuClaim(guestAddress, size) : default;
+        using var managedWriteClaim = isWritten && !claimHeld ? _managedWrites.BeginGpuClaim(guestAddress, size) : default;
 
         var memoSet = -1;
         (GpuBuffer? Buffer, ulong Offset) remembered = default;

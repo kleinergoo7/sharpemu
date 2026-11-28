@@ -1,10 +1,14 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
+using SharpEmu.GnmMode.Gpu;
+using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -777,6 +781,164 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(0x45454545u, harness.ReadUInt32(store + 4));
         Assert.False(storedWhileLanding);
         Assert.True(cacheUsableWhileWaiting);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void MarkGpuWritten_PublishesTheImageRangeToGpuDirtyWatchers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            var request = Color32(address);
+            var identifier = harness.Acquire(ref request);
+            // Acquisition alone is not a GPU write: it must leave clean guest bytes alone.
+            Assert.False(GnmGpuWrites.Overlap(address, 4));
+            var versionBefore = harness.Cache.GpuModifiedVersion;
+
+            harness.MarkGpuWritten(identifier);
+            Assert.True(GnmGpuWrites.Overlap(address, 4));
+            // Repeated ownership must not lose or duplicate the dirty publication.
+            harness.MarkGpuWritten(identifier);
+            Assert.True(GnmGpuWrites.Overlap(address, 4));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
+            Assert.True(harness.Cache.HasGpuDirtyPages(address, 4));
+            Assert.True(harness.Cache.GpuModifiedVersion > versionBefore);
+
+            Assert.True(harness.Cache.DownloadToCpu(address, 4));
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+            Assert.False(GnmGpuWrites.Overlap(address, 4));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+            harness.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void MipmappedTargetAlias_SynchronizesGpuWrittenBytesBeforeDetiling()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            const uint width = 64, height = 64, pitch = 64;
+            const ulong sourceBytes = 0x9000;
+            var source = harness.MapBacked(0x20000, ReadWrite);
+            var scratch = harness.MapBacked(0x20000, ReadWrite);
+            // Guest bytes stay stale; only the buffer holds the rendered pattern.
+            harness.Worker.Run(() =>
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(source, sourceBytes, isWritten: true);
+                buffer.Fill(offset, sourceBytes, 0x12345678);
+            });
+            Assert.True(GnmGpuWrites.Overlap(source, sourceBytes));
+            Assert.Equal(0u, harness.ReadUInt32(source));
+
+            GcnImageDescriptor.ObserveColorTarget(source,
+                RegisterWords.Color(source, width, height, GuestTileMode.RenderTarget), pitch, height, 14);
+            var frontend = new GcnShaderFrontend(harness.Memory, _ => scratch);
+            uint[] gcn =
+            [
+                (uint)(source >> 8), (4u << 20) | (7u << 26), (width - 1) | ((height - 1) << 14),
+                (9u << 28) | (14u << 20) | (1u << 16) | 0xFAC,
+                (pitch - 1) << 13, 0, 0, 0,
+            ];
+            var normalized = frontend.NormalizeImageDescriptor(gcn, ShaderStage.Pixel, 0xE005, "test-mip-target-gpu");
+            Assert.NotEqual(new uint[8], normalized);
+            Assert.True(GnmGpuWrites.Overlap(source, sourceBytes));
+
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+            var sampled = frontend.ResolveTexture(normalized, shape, 0xE005, 0);
+            var levelOffset = sampled.Request.Description.MipLayout[0].Offset;
+            Span<byte> texel = stackalloc byte[4];
+            Assert.True(harness.Memory.TryRead(scratch + levelOffset, texel));
+            Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(texel));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+            harness.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void AcquireColorTarget_WithoutWrite_KeepsGuestRangeClean()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            var request = AsColorTarget(Color32(address));
+            var identifier = harness.Acquire(ref request);
+            Assert.True(harness.Image(identifier).IsGpuModified);
+            Assert.False(GnmGpuWrites.Overlap(address, 4));
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+            harness.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void MarkGpuWritten_PublishesCurrentImageBytesBeforeCpuSynchronization()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            harness.Write(address, Bytes(0x11111111u));
+            var request = Color32(address);
+            var identifier = harness.Acquire(ref request);
+            // The clear changes the image without scheduling any publication: the buffer still
+            // holds the old bytes, so this fails unless MarkGpuWritten forces the publication.
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 16, 0x5A5A5A5Au)));
+            Assert.Equal(0x11111111u, harness.ReadUInt32(address));
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+
+            harness.MarkGpuWritten(identifier);
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 4));
+            Assert.Equal(0x5A5A5A5Au, harness.ReadUInt32(address));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+            harness.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void MarkGpuWritten_DepthAndStencilStayClean()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var stencilAddress = address + 0x10000;
+        var request = AsDepthTarget(LinearRequest(address, 16, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        request.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        request.View = request.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var identifier = harness.Acquire(ref request);
+
+        harness.MarkGpuWritten(identifier);
+        Assert.True(harness.Image(identifier).IsGpuModified);
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        Assert.False(harness.Cache.HasGpuDirtyBytes(stencilAddress, 4));
         harness.Shutdown();
     }
 }

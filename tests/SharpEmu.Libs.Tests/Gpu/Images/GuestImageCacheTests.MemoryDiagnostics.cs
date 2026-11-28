@@ -27,7 +27,8 @@ public sealed partial class GuestImageCacheTests
         harness.MarkGpuWritten(identifier);
         var image = harness.Image(identifier);
         Assert.True(image.SafeToDownload);
-        Assert.Equal(bufferOverlap, harness.Cache.HasGpuDirtyBytes(address, 4));
+        // GPU ownership now publishes the image's guest range as dirty even without a buffer obtain.
+        Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
 
         var reportMethod = typeof(GuestImageCache).GetMethod("ReportImageMemory", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(reportMethod);
@@ -51,11 +52,11 @@ public sealed partial class GuestImageCacheTests
 
         var largest = Assert.Single(output.ToString().Split('\n'),
             line => line.Contains($"ImageMemoryLargest address=0x{address:X} ", StringComparison.Ordinal));
-        Assert.EndsWith(bufferOverlap ? "retention=dirty-buffer-overlap" : "retention=requires-readback", largest.TrimEnd());
+        Assert.EndsWith("retention=dirty-buffer-overlap", largest.TrimEnd());
         Assert.True(image.SafeToDownload);
-        Assert.Equal(bufferOverlap, harness.Cache.HasGpuDirtyBytes(address, 4));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
         harness.Worker.Run(() => harness.Images.RunGarbageCollector());
-        Assert.Equal(bufferOverlap, harness.Images.Contains(identifier));
+        Assert.True(harness.Images.Contains(identifier));
         if (bufferOverlap)
             Assert.True(image.IsGpuModified);
         harness.Shutdown();

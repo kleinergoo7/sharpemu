@@ -812,20 +812,50 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             throw SubmissionScheduler.ReadOnlyViolation("gpu written");
         }
 
-        using var held = _lock.Hold();
-        var image = _slots[imageIdentifier];
-        RecordResourceHistory("gpu-image-written", image.Description.Data.Address, image.Description.Data.Size,
-            image.Description.PixelFormat, image.Description.Extent);
-        if (!image.Registered || image.DepthOwner.IsValid)
+        // Admission precedes the image lock (GuestWriteReservations.cs:303). Only an explicit
+        // GPU write publishes dirty bytes; view acquisition never reaches this method. Depth
+        // and stencil planes keep their native-only ownership and are left untouched.
+        GuestSpan range = default;
+        var publish = false;
+        using (_lock.Read())
         {
-            throw SubmissionScheduler.Fatal($"An image that is not available cannot be marked GPU-written: address=0x{image.Description.Data.Address:X16} registered={image.Registered} proxy={image.DepthOwner.IsValid}.");
+            var image = _slots[imageIdentifier];
+            if (!image.Registered || image.DepthOwner.IsValid)
+            {
+                throw SubmissionScheduler.Fatal($"An image that is not available cannot be marked GPU-written: address=0x{image.Description.Data.Address:X16} registered={image.Registered} proxy={image.DepthOwner.IsValid}.");
+            }
+
+            if (!image.Description.IsDepth && ImageDescription.IsValidRange(image.Description.Data))
+            {
+                range = image.Description.Data;
+                publish = true;
+            }
         }
 
-        WatchImage(imageIdentifier);
-        TakeGpuOwnership(image);
-        if (image.Description.HasStencil)
+        if (publish)
         {
-            TakeStencilOwnership(imageIdentifier, image);
+            // Force the image's current native bytes into the buffer before publishing the dirty
+            // range. A later TrySynchronizeCpuRead can then only download those current bytes.
+            // This reuses the raw/formatted write publication path; publishing clears IsGpuModified,
+            // so an already scheduled readback becomes a no-op instead of publishing twice.
+            PublishImagesUnderFormattedWrite(range.Address, range.Size);
+            _bufferCache.MarkGpuImageWrite(range.Address, range.Size);
+        }
+
+        using var held = _lock.Hold();
+        var current = _slots[imageIdentifier];
+        if (!current.Registered || current.DepthOwner.IsValid || (publish && current.Description.Data != range))
+        {
+            throw SubmissionScheduler.Fatal($"The GPU-written image changed during publication: address=0x{current.Description.Data.Address:X16}.");
+        }
+
+        RecordResourceHistory("gpu-image-written", current.Description.Data.Address, current.Description.Data.Size,
+            current.Description.PixelFormat, current.Description.Extent);
+        WatchImage(imageIdentifier);
+        TakeGpuOwnership(current);
+        if (current.Description.HasStencil)
+        {
+            TakeStencilOwnership(imageIdentifier, current);
         }
     }
 
