@@ -99,6 +99,12 @@ internal static class ResidentImageBacking
 
                 backedPages++;
             }
+            else if (KernelMemoryCompatExports.TryReadPrtBacking(backing, address + offset, target))
+            {
+                // A page outside the ordinary backing map can still be PRT-resident; read it
+                // rather than treating real texels as a hole.
+                backedPages++;
+            }
             else
             {
                 target.Clear();
