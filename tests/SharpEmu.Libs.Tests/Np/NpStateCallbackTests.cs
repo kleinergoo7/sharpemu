@@ -53,7 +53,7 @@ public sealed class NpStateCallbackTests
     }
 
     [Fact]
-    public void UnregisterStateCallback_StopsFurtherDelivery()
+    public void UnregisterWithUnknownId_DoesNotClearTheLegacySlot()
     {
         var ctx = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen4);
         var scheduler = new RecordingScheduler();
@@ -64,13 +64,15 @@ public sealed class NpStateCallbackTests
             ctx[CpuRegister.Rdi] = 0x1000;
             ctx[CpuRegister.Rsi] = 0x2000;
             Assert.Equal(0, NpManagerExports.NpRegisterStateCallback(ctx));
-            // The legacy slot carries no id, so the id-based unregister reports
-            // NOT_REGISTERED while still clearing the slot for teardown.
+            // The legacy slot carries no id, so an id-based unregister cannot name it and
+            // must leave it registered instead of clearing an unrelated callback.
             Assert.Equal(NotRegistered, NpStateCallbackExports.NpUnregisterStateCallback(ctx));
 
             NpStateCallbackState.QueueState(0x1000_0000, NpStateCallbackState.StateSignedOut);
             Assert.Equal(0, NpManagerExports.NpCheckCallback(ctx));
-            Assert.Empty(scheduler.Calls);
+            var call = Assert.Single(scheduler.Calls);
+            Assert.Equal(0x1000UL, call.EntryPoint);
+            Assert.Equal((ulong)NpStateCallbackState.StateSignedOut, call.Arg1);
         }
         finally
         {
@@ -266,9 +268,48 @@ public sealed class NpStateCallbackTests
         }
     }
 
+    [Fact]
+    public void FailedStateCallback_IsRetriedInsteadOfLosingTheTransition()
+    {
+        var ctx = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen4);
+        var scheduler = new RecordingScheduler();
+        var previous = GuestThreadExecution.Scheduler;
+        try
+        {
+            GuestThreadExecution.Scheduler = scheduler;
+            ctx[CpuRegister.Rdi] = 0x1000;
+            ctx[CpuRegister.Rsi] = 0x2000;
+            Assert.Equal(0, NpManagerExports.NpRegisterStateCallback(ctx));
+
+            scheduler.FailCalls = true;
+            NpStateCallbackState.QueueState(0x1000_0000, NpStateCallbackState.StateSignedOut);
+            Assert.Equal(0, NpManagerExports.NpCheckCallback(ctx));
+            Assert.Single(scheduler.Calls);
+
+            // The transition was potted again, so a later poll delivers it once the guest
+            // callback works instead of losing the SignedOut state forever.
+            scheduler.Calls.Clear();
+            scheduler.FailCalls = false;
+            Assert.Equal(0, NpManagerExports.NpCheckCallback(ctx));
+            var call = Assert.Single(scheduler.Calls);
+            Assert.Equal(0x1000UL, call.EntryPoint);
+            Assert.Equal((ulong)NpStateCallbackState.StateSignedOut, call.Arg1);
+
+            scheduler.Calls.Clear();
+            Assert.Equal(0, NpManagerExports.NpCheckCallback(ctx));
+            Assert.Empty(scheduler.Calls);
+        }
+        finally
+        {
+            GuestThreadExecution.Scheduler = previous;
+            NpStateCallbackState.ResetForTests();
+        }
+    }
+
     private sealed class RecordingScheduler : IGuestThreadScheduler
     {
         public List<(ulong EntryPoint, ulong Arg0, ulong Arg1, ulong Arg2, ulong Arg3)> Calls { get; } = [];
+        public bool FailCalls { get; set; }
         public bool SupportsGuestContextTransfer => false;
 
         public bool TryCallGuestFunction(CpuContext callerContext, ulong entryPoint, ulong firstArgument, ulong secondArgument,
@@ -294,8 +335,8 @@ public sealed class NpStateCallbackTests
         {
             Calls.Add((entryPoint, firstArgument, secondArgument, thirdArgument, fourthArgument));
             returnValue = 0;
-            error = null;
-            return true;
+            error = FailCalls ? "guest callback faulted" : null;
+            return !FailCalls;
         }
 
         public void RegisterGuestThreadContext(ulong threadHandle, CpuContext context) => throw new NotSupportedException();
