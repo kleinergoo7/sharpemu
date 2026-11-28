@@ -469,13 +469,23 @@ public sealed class Audio3dExportsTests
             context[CpuRegister.Rsi] = 0;
             Assert.Equal(unchecked((int)0x80EA0002), Audio3dExports.PortPush(context));
 
+            // Nothing mixed yet: Push must not report success for audio that does not exist.
             context[CpuRegister.Rdi] = port;
-            Assert.Equal(0, Audio3dExports.PortPush(context));
-            Assert.Equal(0, Audio3dExports.PortPush(context));
+            context[CpuRegister.Rsi] = 0;
+            Assert.Equal(unchecked((int)NotReady), Audio3dExports.PortPush(context));
 
+            // Two advances fill the depth-2 queue; two pushes consume them.
+            Assert.Equal(0, Audio3dExports.PortAdvance(context));
+            Assert.Equal(0, Audio3dExports.PortAdvance(context));
+            Assert.Equal(unchecked((int)NotReady), Audio3dExports.PortAdvance(context));
+            Assert.Equal(0, Audio3dExports.PortPush(context));
+            Assert.Equal(0, Audio3dExports.PortPush(context));
+            Assert.Equal(unchecked((int)NotReady), Audio3dExports.PortPush(context));
+
+            // A blocking push with no queued frame still returns NotReady instead of dropping.
             context[CpuRegister.Rdi] = port;
             context[CpuRegister.Rsi] = 1;
-            Assert.Equal(0, Audio3dExports.PortPush(context));
+            Assert.Equal(unchecked((int)NotReady), Audio3dExports.PortPush(context));
         }
         finally
         {

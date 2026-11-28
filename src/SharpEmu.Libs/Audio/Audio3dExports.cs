@@ -287,26 +287,20 @@ public static class Audio3dExports
                 return ctx.SetReturn(Audio3dErrorNotSupported);
             }
 
-            if (port.MixedQueue.Count < port.QueueDepth)
+            if (port.MixedQueue.Count == 0)
             {
-                return ctx.SetReturn(0);
+                // Nothing has been mixed yet. Reporting success here made the guest believe
+                // queued audio had played while no frame was ever consumed.
+                return ctx.SetReturn(Audio3dErrorNotReady);
             }
 
-            // No host 3D backend is wired yet: submitted frames are released
-            // after queue accounting instead of reaching audio output.
-            port.MixedQueue.Dequeue();
-            TracePushDropped(portId);
-            if (blocking == 0)
-            {
-                return ctx.SetReturn(0);
-            }
-
-            while (port.MixedQueue.Count >= port.QueueDepth)
-            {
-                port.MixedQueue.Dequeue();
-                TracePushDropped(portId);
-            }
-
+            // Consume the oldest mixed frame: it is the one the output has finished with.
+            // There is no host 3D backend yet, but the queue must drain in step with the
+            // guest's Advance calls instead of filling up and dropping frames while Push
+            // keeps reporting success. `blocking` only waits for space, and consuming a
+            // frame always makes space, so both modes return immediately.
+            _ = port.MixedQueue.Dequeue();
+            TracePushConsumed(portId, blocking);
             return ctx.SetReturn(0);
         }
     }
@@ -832,12 +826,14 @@ public static class Audio3dExports
         }
     }
 
-    private static void TracePushDropped(uint portId)
+    private static void TracePushConsumed(uint portId, uint blocking)
     {
         var n = Interlocked.Increment(ref _pushDropTraceCount);
         if (n <= 8 || n % 500 == 0)
         {
-            TraceAudio3d($"port-push#{n} port={portId} frames-released-without-audio-output reason=no-host-backend");
+            // No host 3D output exists, so the consumed frame still ends here; unlike before,
+            // it is a frame that was actually mixed and queued, not one evicted under pressure.
+            TraceAudio3d($"port-push#{n} port={portId} blocking={blocking} mixed-frame-consumed reason=no-host-backend");
         }
     }
 }
