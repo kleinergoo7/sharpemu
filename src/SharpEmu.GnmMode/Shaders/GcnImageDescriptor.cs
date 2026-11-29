@@ -554,6 +554,8 @@ public static class GcnImageDescriptor
         11 or 12 => 8,
         13 => 12,
         14 => 16,
+        34 => 4, // 9_9_9_5 float (unified format 132)
+
         35 or 38 => 8,
         36 or 37 or 39 or 40 or 41 => 16,
         _ => 0,

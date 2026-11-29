@@ -307,7 +307,7 @@ public static partial class GcnShaderDecoder
             name = imageOpcode switch
             {
                 0 => "ImageLoad", 1 => "ImageLoadMip", 8 => "ImageStore",
-                0x0E or (>= 0x20 and <= 0x60) or (>= 0x68 and <= 0x6F) => Gen5ShaderTranslator.MimgOpcodeName(imageOpcode),
+                0x0E or (>= 0x0F and <= 0x1F) or (>= 0x20 and <= 0x60) or (>= 0x68 and <= 0x6F) => Gen5ShaderTranslator.MimgOpcodeName(imageOpcode),
                 _ => "",
             };
             if ((word & ((1u << 15) | (1u << 16) | (1u << 17))) != 0 ||
