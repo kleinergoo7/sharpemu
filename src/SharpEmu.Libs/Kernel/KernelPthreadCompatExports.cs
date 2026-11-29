@@ -406,7 +406,7 @@ public static class KernelPthreadCompatExports
         LibraryName = "libKernel")]
     public static int PthreadYield(CpuContext ctx)
     {
-        _ = ctx;
+        ReportMutexHeldAcrossYield(ctx);
         if (!Thread.Yield())
         {
             Thread.Sleep(0);
@@ -2546,6 +2546,68 @@ public static class KernelPthreadCompatExports
         if (nextWaiter is { Cooperative: true })
         {
             WakeProfiledMutexWaiter(state, nextWaiter);
+        }
+    }
+
+    // Opt-in diagnostic: a guest thread that yields (sched_yield/usleep style
+    // waits) while it still owns a mutex is either about to block with the lock
+    // held or has lost its unlock. Both wedge every other locker, and the guest
+    // stack at the yield names the wait it is entering.
+    private static readonly bool _logMutexHeldAcrossYield = string.Equals(
+        Environment.GetEnvironmentVariable("SHARPEMU_LOG_PTHREAD_HELD_YIELD"),
+        "1",
+        StringComparison.Ordinal);
+
+    private static long _mutexHeldAcrossYieldReports;
+
+    private static void ReportMutexHeldAcrossYield(CpuContext ctx)
+    {
+        if (!_logMutexHeldAcrossYield ||
+            Interlocked.Read(ref _mutexHeldAcrossYieldReports) >= 16)
+        {
+            return;
+        }
+
+        var threadHandle = KernelPthreadState.GetCurrentThreadHandle();
+        var owned = new System.Text.StringBuilder();
+        foreach (var pair in _mutexStates)
+        {
+            var state = pair.Value;
+            if (state.OwnerThreadId != threadHandle || state.RecursionCount <= 0)
+            {
+                continue;
+            }
+
+            owned.Append($" 0x{pair.Key:X16}(id=0x{state.ProfileIdentity:X},rec={state.RecursionCount},waiters={state.QueuedWaiterCount})");
+        }
+
+        if (owned.Length == 0 ||
+            Interlocked.Increment(ref _mutexHeldAcrossYieldReports) > 16)
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[LOADER][WARN] guest thread {KernelPthreadState.DescribeThreadHandle(threadHandle)} " +
+            $"yields while owning mutexes:{owned} rip=0x{ctx.Rip:X16} " +
+            $"managed={Environment.CurrentManagedThreadId}");
+        var rbp = ctx[CpuRegister.Rbp];
+        for (var frame = 0; frame < 12; frame++)
+        {
+            if (!ctx.TryReadUInt64(rbp, out var nextFrame) ||
+                !ctx.TryReadUInt64(rbp + 8, out var frameReturn))
+            {
+                break;
+            }
+
+            Console.Error.WriteLine(
+                $"[LOADER][WARN]   yield-owner frame{frame} ret=0x{frameReturn:X16} rbp=0x{rbp:X16}");
+            if (nextFrame <= rbp || nextFrame - rbp > 0x100000)
+            {
+                break;
+            }
+
+            rbp = nextFrame;
         }
     }
 
