@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Audio;
 using Xunit;
 
@@ -16,6 +17,28 @@ public sealed class Audio3dExportsTests
     private const int InvalidPort = unchecked((int)0x80EA0002);
     private const int InvalidObject = unchecked((int)0x80EA0003);
     private const int OutOfResources = unchecked((int)0x80EA0006);
+
+    static Audio3dExportsTests()
+    {
+        // Unit tests must never open the host audio device; individual tests install
+        // a fake stream when they exercise output.
+        Audio3dExports.StreamFactoryForTests = _ => null;
+    }
+
+    private sealed class CountingStream : IHostAudioStream
+    {
+        public int SubmittedBytes { get; private set; }
+
+        public bool Submit(ReadOnlySpan<byte> stereoPcm16)
+        {
+            SubmittedBytes += stereoPcm16.Length;
+            return true;
+        }
+
+        public void Dispose()
+        {
+        }
+    }
 
     private static CpuContext NewContext(out FakeCpuMemory memory)
     {
@@ -498,6 +521,8 @@ public sealed class Audio3dExportsTests
     public void Push_RequiresPushCapabilityAndDepth()
     {
         var context = NewContext(out var memory);
+        var stream = new CountingStream();
+        Audio3dExports.StreamFactoryForTests = _ => stream;
         try
         {
             context[CpuRegister.Rdi] = 0;
@@ -525,6 +550,73 @@ public sealed class Audio3dExportsTests
             context[CpuRegister.Rdi] = port;
             context[CpuRegister.Rsi] = 1;
             Assert.Equal(unchecked((int)NotReady), Audio3dExports.PortPush(context));
+            Assert.True(stream.SubmittedBytes > 0);
+        }
+        finally
+        {
+            Audio3dExports.StreamFactoryForTests = _ => null;
+            Audio3dExports.ResetRuntimeState();
+        }
+    }
+
+    [Fact]
+    public void BedWrite_MixesInterleavedChannelsAndPushSubmits()
+    {
+        var context = NewContext(out var memory);
+        var stream = new CountingStream();
+        Audio3dExports.StreamFactoryForTests = _ => stream;
+        try
+        {
+            context[CpuRegister.Rdi] = 0;
+            Assert.Equal(0, Audio3dExports.Initialize(context));
+            var port = OpenDefaultPort(context, memory, out _);
+
+            // Two-channel S16 bed audio, four frames, at a distinct address.
+            const ulong buffer = MemoryBase + 0x300;
+            Span<byte> samples = stackalloc byte[4 * 2 * 2];
+            for (var i = 0; i < samples.Length; i++)
+            {
+                samples[i] = (byte)(i * 7);
+            }
+
+            Assert.True(memory.TryWrite(buffer, samples));
+            context[CpuRegister.Rdi] = port;
+            context[CpuRegister.Rsi] = 2;
+            context[CpuRegister.Rdx] = 0;
+            context[CpuRegister.Rcx] = buffer;
+            context[CpuRegister.R8] = 4;
+            Assert.Equal(0, Audio3dExports.BedWrite(context));
+
+            Assert.Equal(0, Audio3dExports.PortAdvance(context));
+            context[CpuRegister.Rdi] = port;
+            context[CpuRegister.Rsi] = 0;
+            Assert.Equal(0, Audio3dExports.PortPush(context));
+            Assert.Equal(0x100 * 2 * sizeof(short), stream.SubmittedBytes);
+        }
+        finally
+        {
+            Audio3dExports.StreamFactoryForTests = _ => null;
+            Audio3dExports.ResetRuntimeState();
+        }
+    }
+
+    [Fact]
+    public void BedWrite2_RejectsAnUnknownOutputRoute()
+    {
+        var context = NewContext(out var memory);
+        try
+        {
+            context[CpuRegister.Rdi] = 0;
+            Assert.Equal(0, Audio3dExports.Initialize(context));
+            var port = OpenDefaultPort(context, memory, out _);
+
+            context[CpuRegister.Rdi] = port;
+            context[CpuRegister.Rsi] = 2;
+            context[CpuRegister.Rdx] = 0;
+            context[CpuRegister.Rcx] = MemoryBase + 0x300;
+            context[CpuRegister.R8] = 4;
+            context[CpuRegister.R9] = 3;
+            Assert.Equal(InvalidParameter, Audio3dExports.BedWrite2(context));
         }
         finally
         {
