@@ -4,13 +4,14 @@
 using System.Buffers.Binary;
 using System.Threading;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Libs.Audio;
 
 // PlayStation 4 3D audio: lifecycle, ports and objects with the validation and
-// return codes of the reference implementation. Queued object audio is stored
-// per the specified granularity padding. There is no host 3D backend yet, so
-// mixing and output draining are covered separately.
+// return codes of the reference implementation. Object PCM is mono and bed audio
+// carries 2/6/8 interleaved channels; both are padded to the port granularity and
+// mixed to stereo, then pushed to the host stereo PCM sink.
 public static class Audio3dExports
 {
     private const int Audio3dErrorInvalidPort = unchecked((int)0x80EA0002);
@@ -53,6 +54,8 @@ public static class Audio3dExports
         public readonly Dictionary<uint, Audio3dObject> Objects = new();
         public uint NextObjectId;
         public readonly Queue<byte[]> MixedQueue = new();
+        public readonly Queue<BedFrame> BedQueue = new();
+        public IHostAudioStream? HostStream;
     }
 
     private sealed class Audio3dObject
@@ -66,6 +69,30 @@ public static class Audio3dExports
     {
         public required byte[] Data;
         public required uint Format;
+    }
+
+    private sealed record BedFrame(byte[] Data, uint Format, uint Channels);
+
+    internal static Func<uint, IHostAudioStream?>? StreamFactoryForTests;
+
+    private static IHostAudioStream? OpenHostStream()
+    {
+        if (StreamFactoryForTests is { } factory)
+        {
+            return factory(48000);
+        }
+
+        try
+        {
+            var audio = HostPlatform.Current.Audio;
+            return audio is IHostPcmAudioOutput pcm
+                ? pcm.OpenPcmStream(48000, 2, HostPcmFormat.Signed16)
+                : audio.OpenStereoPcm16Stream(48000);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     private const float DownmixFront = 1.0f;
@@ -168,6 +195,12 @@ public static class Audio3dExports
     private static void MixPortFrame(Audio3dPort port)
     {
         var sources = new List<(byte[] Data, uint Format, float Gain)>();
+        if (port.BedQueue.Count != 0)
+        {
+            var bed = port.BedQueue.Dequeue();
+            sources.Add((bed.Data, bed.Format, 1.0f));
+        }
+
         foreach (var obj in port.Objects.Values)
         {
             if (obj.PcmQueue.Count == 0)
@@ -244,6 +277,7 @@ public static class Audio3dExports
             // Flush drops everything queued for the port: already mixed output and the PCM
             // objects still hold. Mixing one frame only to discard it left the rest queued.
             port.MixedQueue.Clear();
+            port.BedQueue.Clear();
             foreach (var obj in port.Objects.Values)
             {
                 obj.PcmQueue.Clear();
@@ -261,7 +295,8 @@ public static class Audio3dExports
     public static int PortPush(CpuContext ctx)
     {
         var portId = unchecked((uint)ctx[CpuRegister.Rdi]);
-        var blocking = unchecked((uint)ctx[CpuRegister.Rsi]);
+        byte[]? frame = null;
+        IHostAudioStream? stream = null;
         lock (_stateGate)
         {
             if (!_ports.TryGetValue(portId, out var port))
@@ -276,26 +311,39 @@ public static class Audio3dExports
 
             if (port.MixedQueue.Count == 0)
             {
-                // Nothing has been mixed yet. Reporting success here made the guest believe
-                // queued audio had played while no frame was ever consumed.
                 return ctx.SetReturn(Audio3dErrorNotReady);
             }
 
-            // Consume the oldest mixed frame: it is the one the output has finished with.
-            // There is no host 3D backend yet, but the queue must drain in step with the
-            // guest's Advance calls instead of filling up and dropping frames while Push
-            // keeps reporting success. `blocking` only waits for space, and consuming a
-            // frame always makes space, so both modes return immediately.
-            _ = port.MixedQueue.Dequeue();
-            TracePushConsumed(portId, blocking);
-            return ctx.SetReturn(0);
+            frame = port.MixedQueue.Dequeue();
+            stream = port.HostStream;
         }
+
+        if (stream is null)
+        {
+            // No host output device: report the frame as unsupported instead of pretending
+            // it was played.
+            TraceAudio3d($"port-push port={portId} frames-dropped reason=no-host-audio-output");
+            return ctx.SetReturn(Audio3dErrorNotSupported);
+        }
+
+        if (!stream.Submit(frame))
+        {
+            return ctx.SetReturn(Audio3dErrorNotReady);
+        }
+
+        TracePushConsumed(portId, 0);
+        return ctx.SetReturn(0);
     }
 
     public static void ResetRuntimeState()
     {
         lock (_stateGate)
         {
+            foreach (var port in _ports.Values)
+            {
+                port.HostStream?.Dispose();
+            }
+
             _initialized = false;
             _ports.Clear();
         }
@@ -340,6 +388,11 @@ public static class Audio3dExports
             if (!_initialized)
             {
                 return ctx.SetReturn(Audio3dErrorNotReady);
+            }
+
+            foreach (var port in _ports.Values)
+            {
+                port.HostStream?.Dispose();
             }
 
             _ports.Clear();
@@ -518,6 +571,7 @@ public static class Audio3dExports
                 MaxObjects = maxObjects,
                 QueueDepth = queueDepth,
                 BufferMode = bufferMode,
+                HostStream = OpenHostStream(),
             };
 
             if (!TryWriteUInt32(ctx, portIdAddress, id))
@@ -531,6 +585,75 @@ public static class Audio3dExports
     }
 
     [SysAbiExport(
+        Nid = "9tEwE0GV0qo",
+        ExportName = "sceAudio3dBedWrite",
+        Target = Generation.Gen4,
+        LibraryName = "libSceAudio3d")]
+    public static int BedWrite(CpuContext ctx) => BedWriteCore(ctx, route: 0);
+
+    [SysAbiExport(
+        Nid = "xH4Q9UILL3o",
+        ExportName = "sceAudio3dBedWrite2",
+        Target = Generation.Gen4,
+        LibraryName = "libSceAudio3d")]
+    public static int BedWrite2(CpuContext ctx) => BedWriteCore(ctx, unchecked((int)ctx[CpuRegister.R9]));
+
+    private static int BedWriteCore(CpuContext ctx, int route)
+    {
+        var portId = unchecked((uint)ctx[CpuRegister.Rdi]);
+        var channels = unchecked((uint)ctx[CpuRegister.Rsi]);
+        var format = unchecked((uint)ctx[CpuRegister.Rdx]);
+        var bufferAddress = ctx[CpuRegister.Rcx];
+        var numSamples = unchecked((uint)ctx[CpuRegister.R8]);
+
+        if (route is < 0 or > 2 || format > PcmFormatFloat)
+        {
+            return ctx.SetReturn(Audio3dErrorInvalidParameter);
+        }
+
+        if (channels is not (2 or 6 or 8) || bufferAddress == 0 || numSamples == 0)
+        {
+            return ctx.SetReturn(Audio3dErrorInvalidParameter);
+        }
+
+        var bytesPerSample = format == PcmFormatFloat ? (uint)sizeof(float) : (uint)sizeof(short);
+        if ((bufferAddress & (bytesPerSample - 1)) != 0)
+        {
+            return ctx.SetReturn(Audio3dErrorInvalidParameter);
+        }
+
+        lock (_stateGate)
+        {
+            if (!_ports.TryGetValue(portId, out var port))
+            {
+                return ctx.SetReturn(Audio3dErrorInvalidPort);
+            }
+
+            if (port.BedQueue.Count >= port.QueueDepth)
+            {
+                return ctx.SetReturn(Audio3dErrorNotReady);
+            }
+
+            var frameBytes = (ulong)port.Granularity * channels * bytesPerSample;
+            if (frameBytes > int.MaxValue)
+            {
+                return ctx.SetReturn(Audio3dErrorInvalidParameter);
+            }
+
+            var data = new byte[frameBytes];
+            var copySamples = Math.Min(numSamples, port.Granularity);
+            var copyBytes = (int)(copySamples * channels * bytesPerSample);
+            if (!ctx.Memory.TryRead(bufferAddress, data.AsSpan(0, copyBytes)))
+            {
+                return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            port.BedQueue.Enqueue(new BedFrame(data, format, channels));
+            return ctx.SetReturn(0);
+        }
+    }
+
+    [SysAbiExport(
         Nid = "OyVqOeVNtSk",
         ExportName = "sceAudio3dPortClose",
         Target = Generation.Gen4,
@@ -538,14 +661,18 @@ public static class Audio3dExports
     public static int PortClose(CpuContext ctx)
     {
         var portId = unchecked((uint)ctx[CpuRegister.Rdi]);
+        IHostAudioStream? stream;
         lock (_stateGate)
         {
-            if (!_ports.Remove(portId))
+            if (!_ports.Remove(portId, out var port))
             {
                 return ctx.SetReturn(Audio3dErrorInvalidPort);
             }
+
+            stream = port.HostStream;
         }
 
+        stream?.Dispose();
         return ctx.SetReturn(0);
     }
 
@@ -782,16 +909,11 @@ public static class Audio3dExports
             return Audio3dErrorNotReady;
         }
 
-        // numSamples is the interleaved total; keep enough of it for the mixer to
-        // infer 2/3/6/8 channels instead of always folding to mono.
-        const uint MaxChannels = 8;
-        if (numSamples > (ulong)port.Granularity * MaxChannels)
-        {
-            return Audio3dErrorInvalidParameter;
-        }
-
-        var frameBytes = new byte[numSamples * bytesPerSample];
-        if (!ctx.Memory.TryRead(bufferAddress, frameBytes))
+        // Object PCM is mono in the ABI; pad/truncate to one granularity so the mixer
+        // reads exactly one channel. Bed audio carries its channel count explicitly.
+        var frameBytes = new byte[port.Granularity * bytesPerSample];
+        var copySamples = Math.Min(numSamples, port.Granularity);
+        if (!ctx.Memory.TryRead(bufferAddress, frameBytes.AsSpan(0, (int)(copySamples * bytesPerSample))))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
