@@ -923,6 +923,25 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void MarkGpuWritten_TiledDepthKeepsOwnershipWithoutABufferClaim()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        // A real tiled depth target, as the renderer builds it from the depth registers.
+        var depth = ImageRequestBuilders.DepthTarget(RegisterWords.Depth(address, 64, 64), _vulkan.DeviceInfo);
+        Assert.NotNull(depth);
+        var request = depth.Value.Request;
+        var identifier = harness.Acquire(ref request);
+
+        harness.MarkGpuWritten(identifier);
+        Assert.True(harness.Image(identifier).IsGpuModified);
+        // Tiled depth has no linear CPU view; no whole-target buffer claim is made for it.
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void MarkGpuWritten_PublishesTheDepthRange()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
