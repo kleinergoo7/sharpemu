@@ -65,7 +65,14 @@ public sealed partial class GnmSelfLoader : ISelfLoader
 
         var imageSize = headers.Where(IsLoad).Select(header => checked(header.VirtualAddress + header.MemorySize))
             .DefaultIfEmpty().Max();
-        var imageBase = AllocateImage(memory, imageSize, main);
+        // ET_SCE_EXEC segments and entry are absolute; adding a load base would map them
+        // at twice their address. Map them in place with base zero.
+        var imageBase = layout.IsFixedImage ? 0UL : AllocateImage(memory, imageSize, main);
+        if (layout.IsFixedImage && main)
+        {
+            _moduleArenaStart = 0;
+            _moduleArenaEnd = 0;
+        }
         for (var i = 0; i < headers.Count; i++)
         {
             var header = headers[i];

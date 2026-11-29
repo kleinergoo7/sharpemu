@@ -20,6 +20,8 @@ public sealed class GnmLoader
     private readonly int _dynamicDataIndex;
 
     public ElfHeader ElfHeader { get; }
+
+    public bool IsFixedImage => ElfHeader.Type == 0xFE00;
     public IReadOnlyList<ProgramHeader> ProgramHeaders => _segments;
     public bool IsSelf => _isSelf;
     public IReadOnlyDictionary<long, ulong> DynamicEntries => _dynamicEntries;
@@ -44,8 +46,10 @@ public sealed class GnmLoader
             throw new InvalidDataException("GNM mode requires a PS4 x86-64 little-endian ELF.");
 
         ElfHeader = MemoryMarshal.Read<ElfHeader>(elf);
-        if (ElfHeader.Type is not (3 or 0xFE10 or 0xFE18))
-            throw new NotSupportedException($"PS4 ELF type 0x{ElfHeader.Type:X} is not a supported relocatable image.");
+        // 3/0xFE10/0xFE18 are relocatable (a load base is added); 0xFE00 (ET_SCE_EXEC)
+        // already carries absolute segment addresses and an absolute entry.
+        if (ElfHeader.Type is not (3 or 0xFE00 or 0xFE10 or 0xFE18))
+            throw new NotSupportedException($"PS4 ELF type 0x{ElfHeader.Type:X} is not a supported image.");
 
         var headerOffset = BinaryPrimitives.ReadUInt64LittleEndian(elf[32..]);
         var headerSize = BinaryPrimitives.ReadUInt16LittleEndian(elf[54..]);
