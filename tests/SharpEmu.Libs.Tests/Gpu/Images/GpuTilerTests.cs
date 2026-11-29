@@ -263,6 +263,9 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
     [InlineData(4u, 0u)]
     [InlineData(16u, 0u)]
     [InlineData(4u, 1u)]
+    [InlineData(16u, 1u)]
+    [InlineData(4u, 2u)]
+    [InlineData(16u, 2u)]
     public void MacroDetile_MatchesTheThin2DThinAddress(uint bytes, uint layer)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
