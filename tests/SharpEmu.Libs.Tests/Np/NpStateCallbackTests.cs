@@ -345,6 +345,25 @@ public sealed class NpStateCallbackTests
         }
     }
 
+    [Fact]
+    public void RegisterA_ReportsCallbackMaxWhenTheTableIsFull()
+    {
+        NpStateCallbackState.ResetForTests();
+        try
+        {
+            for (var index = 0; index < 16; index++)
+            {
+                Assert.True(NpStateCallbackState.RegisterA(0x1000UL + (ulong)index, 0) > 0);
+            }
+
+            Assert.Equal(unchecked((int)0x8055001D), NpStateCallbackState.RegisterA(0x2000, 0));
+        }
+        finally
+        {
+            NpStateCallbackState.ResetForTests();
+        }
+    }
+
     private sealed class RecordingScheduler : IGuestThreadScheduler
     {
         public List<(ulong EntryPoint, ulong Arg0, ulong Arg1, ulong Arg2, ulong Arg3)> Calls { get; } = [];
