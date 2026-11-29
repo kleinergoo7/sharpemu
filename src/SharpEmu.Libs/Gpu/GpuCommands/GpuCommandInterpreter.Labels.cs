@@ -208,6 +208,9 @@ public sealed partial class GpuCommandInterpreter
                             }
 
                             break;
+                        // BF4 submits the 0x1B cache action with the same 64-bit
+                        // type-0x04/index-5 label write as 0x38.
+                        case 0x1B:
                         case 0x38:
                             switch (eopEventType)
                             {
