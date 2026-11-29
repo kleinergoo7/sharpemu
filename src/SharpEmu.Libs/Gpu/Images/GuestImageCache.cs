@@ -829,10 +829,15 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         // Force the current native bytes of the attachment into the buffer before claiming the
-        // range. This covers depth as well as color: a later CPU read must see the bytes the GPU
-        // wrote, not stale guest memory. A stencil plane has no backing image of its own; its
-        // association is published through TakeStencilOwnership and its watch must stay intact.
-        PublishImageWriteRange(dataRange);
+        // range. Linear depth (an occlusion buffer the guest reads on the CPU) publishes like
+        // color, so a raw read sees the GPU's bytes. A tiled depth target has no linear CPU view:
+        // claiming its whole tiled range in the buffer cache on every write only adds GPU memory
+        // pressure, while a real CPU read goes through the image's own download path. A stencil
+        // plane has no backing image of its own; TakeStencilOwnership handles its watch.
+        if (!written.Description.IsDepth || !written.Description.IsTiled)
+        {
+            PublishImageWriteRange(dataRange);
+        }
 
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Registered: true } current ||
