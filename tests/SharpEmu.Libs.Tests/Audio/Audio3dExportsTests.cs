@@ -293,6 +293,45 @@ public sealed class Audio3dExportsTests
         }
     }
 
+    [Fact]
+    public void GetDefaultOpenParameters_ProducesParametersPortOpenAccepts()
+    {
+        var context = NewContext(out var memory);
+        try
+        {
+            context[CpuRegister.Rdi] = 0;
+            Assert.Equal(0, Audio3dExports.Initialize(context));
+
+            var parameters = MemoryBase + 0x600;
+            context[CpuRegister.Rdi] = parameters;
+            Assert.Equal(0, Audio3dExports.GetDefaultOpenParameters(context));
+            Assert.Equal(0x20UL, ReadU64(memory, parameters));
+            Assert.Equal(0x100u, ReadU32(memory, parameters + 8));
+            Assert.Equal(0u, ReadU32(memory, parameters + 12));
+            Assert.Equal(512u, ReadU32(memory, parameters + 16));
+            Assert.Equal(2u, ReadU32(memory, parameters + 20));
+            Assert.Equal(2u, ReadU32(memory, parameters + 24));
+
+            var idAddress = MemoryBase + 0x200;
+            context[CpuRegister.Rdi] = 0xFF;
+            context[CpuRegister.Rsi] = parameters;
+            context[CpuRegister.Rdx] = idAddress;
+            Assert.Equal(0, Audio3dExports.PortOpen(context));
+            Assert.NotEqual(0xFFFFFFFFu, ReadU32(memory, idAddress));
+        }
+        finally
+        {
+            Audio3dExports.ResetRuntimeState();
+        }
+    }
+
+    private static ulong ReadU64(FakeCpuMemory memory, ulong address)
+    {
+        Span<byte> bytes = stackalloc byte[8];
+        Assert.True(memory.TryRead(address, bytes));
+        return BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+    }
+
     private static uint ReadU32(FakeCpuMemory memory, ulong address)
     {
         Span<byte> bytes = stackalloc byte[4];
@@ -566,7 +605,7 @@ public sealed class Audio3dExportsTests
     }
 
     [Fact]
-    public void ObjectSetAttributes_UnknownObjectReturnsInvalidObject()
+    public void ObjectSetAttributes_UnknownObjectIsASuccessfulNoOp()
     {
         var context = NewContext(out var memory);
         try
@@ -579,7 +618,8 @@ public sealed class Audio3dExportsTests
             context[CpuRegister.Rsi] = 0x4242;
             context[CpuRegister.Rdx] = 1;
             context[CpuRegister.Rcx] = MemoryBase + 0x700;
-            Assert.Equal(InvalidObject, Audio3dExports.ObjectSetAttributes(context));
+            // The reference accepts a batch for an object that is no longer reserved.
+            Assert.Equal(0, Audio3dExports.ObjectSetAttributes(context));
         }
         finally
         {
