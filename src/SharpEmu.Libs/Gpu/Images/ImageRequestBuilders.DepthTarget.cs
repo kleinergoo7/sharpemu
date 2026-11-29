@@ -113,6 +113,16 @@ public static partial class ImageRequestBuilders
     public static DepthTargetResolution? DepthTargetCopy(in DepthTargetWords depthWords, IImageFormatSupport device, bool writeBuffer) =>
         DepthTargetCore(in depthWords, device, copyMode: true, writeBuffer);
 
+    // A stale stencil format bit with STENCIL_ENABLE=1 but ALWAYS compare and no clear does
+    // not touch the plane; only a real comparison or a write-needing clear does.
+    private static bool StencilNeedsPlane(in DepthTargetWords depthWords)
+    {
+        var compareReads = depthWords.StencilCompare != 7 ||
+            (depthWords.BackFaceEnabled && depthWords.StencilCompareBack != 7);
+        return (depthWords.StencilTestEnabled && compareReads) ||
+            (depthWords.StencilClearEnabled && !depthWords.StencilWriteDisabled);
+    }
+
     private static DepthTargetResolution? DepthTargetCore(in DepthTargetWords depthWords, IImageFormatSupport device, bool copyMode, bool writeBuffer)
     {
         var stencilFormatActive = depthWords.StencilFormat != GuestStencilFormat.Invalid;
@@ -146,7 +156,8 @@ public static partial class ImageRequestBuilders
         // (BF1 does) would otherwise fault in the middle of a frame.
         var depthCompareReads = depthWords.DepthTestEnabled && depthWords.DepthCompare != 7;
         var depthTestActive = depthCompareReads || depthWords.DepthBoundsEnabled;
-        var depthWriteActive = !depthWords.DepthWriteDisabled && depthWords.ZWriteBase != 0;
+        var depthWriteActive = !depthWords.DepthWriteDisabled &&
+            (depthWords.DepthWriteEnabled || depthWords.DepthClearEnabled) && depthWords.ZWriteBase != 0;
         var splitDepthBases = depthWriteActive && depthTestActive && depthWords.ZWriteBase != depthWords.ZReadBase;
         if (!copyMode && splitDepthBases)
         {
@@ -208,9 +219,7 @@ public static partial class ImageRequestBuilders
                     $"The stencil attachment state is not supported: stencilInfo=0x{depthWords.StencilInfo:X8} htile={hasHtile} read=0x{depthWords.StencilReadBase:X16} write=0x{depthWords.StencilWriteBase:X16}.");
             }
         }
-        else if (stencilFormatActive && !copyMode &&
-            (depthWords.StencilTestEnabled ||
-                (depthWords.StencilClearEnabled && !depthWords.StencilWriteDisabled)))
+        else if (stencilFormatActive && !copyMode && StencilNeedsPlane(depthWords))
         {
             // The format bit is set but no stencil memory is bound while the draw still needs the plane.
             throw SubmissionScheduler.Fatal(
