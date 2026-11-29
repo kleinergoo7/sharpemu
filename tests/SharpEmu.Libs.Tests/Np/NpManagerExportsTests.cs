@@ -111,13 +111,11 @@ public sealed class NpManagerExportsTests
         Assert.Equal(unchecked((int)0x80550003), NpManagerExports.NpCheckNpReachability(ctx));
     }
 
-    [Theory]
-    [InlineData(Generation.Gen4)]
-    [InlineData(Generation.Gen5)]
-    public void ProfileQueries_ReportSignedOutAndLeaveBuffersUntouched(Generation generation)
+    [Fact]
+    public void ProfileQueries_ReportSignedOutOnGen4AndAreUnimplementedOnGen5()
     {
         var memory = new FakeCpuMemory(MemoryBase, 0x1000);
-        var ctx = new CpuContext(memory, generation);
+        var ctx = new CpuContext(memory, Generation.Gen4);
         ctx[CpuRegister.Rdi] = 0x10000000;
 
         // shadPS4 returns SIGNED_OUT without writing the output when PSN is
@@ -148,6 +146,18 @@ public sealed class NpManagerExportsTests
         Span<byte> country = stackalloc byte[4];
         Assert.True(memory.TryRead(countryAddress, country));
         Assert.All(country.ToArray(), b => Assert.Equal(0xCC, b));
+
+        // The offline profile behaviour is PS4-verified only; Gen5 reports the query as
+        // unimplemented instead of inventing a signed-out identity.
+        var gen5 = new CpuContext(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen5);
+        gen5[CpuRegister.Rdi] = 0x10000000;
+        gen5[CpuRegister.Rsi] = MemoryBase + 0x100;
+        Assert.Equal(unchecked((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED),
+            NpManagerExports.NpGetAccountIdA(gen5));
+        Assert.Equal(unchecked((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED),
+            NpManagerExports.NpGetOnlineId(gen5));
+        Assert.Equal(unchecked((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED),
+            NpManagerExports.NpGetAccountCountryA(gen5));
     }
 
     [Theory]
