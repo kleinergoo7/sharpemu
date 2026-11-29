@@ -8,6 +8,10 @@ namespace SharpEmu.Libs.Audio;
 public static class AudioInExports
 {
     private const int AudioInErrorNotOpened = unchecked((int)0x80260109);
+    private const int AudioInErrorInvalidSize = unchecked((int)0x80260102);
+    private const int AudioInErrorInvalidFreq = unchecked((int)0x80260103);
+    private const int AudioInErrorInvalidType = unchecked((int)0x80260104);
+    private const int AudioInErrorInvalidParam = unchecked((int)0x80260106);
 
     private static readonly bool TraceEnabled =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_AUDIOIN"), "1", StringComparison.Ordinal);
@@ -28,21 +32,41 @@ public static class AudioInExports
         LibraryName = "libSceAudioIn")]
     public static int Open(CpuContext ctx)
     {
-        // Device, port and priority ids are never negative and the params
-        // pointer must be provided. Rejecting those first keeps malformed
-        // calls distinguishable from the missing-backend path below.
-        var device = unchecked((int)ctx[CpuRegister.Rdi]);
-        var port = unchecked((int)ctx[CpuRegister.Rsi]);
-        var priority = unchecked((int)ctx[CpuRegister.Rdx]);
-        var paramsAddress = ctx[CpuRegister.Rcx];
-        if (device < 0 || port < 0 || priority < 0 || paramsAddress == 0)
+        // ABI: sceAudioInOpen(userId, type, index, len, freq, param). `param` is the
+        // S16 format selector, not a pointer (S16Mono = 0, S16Stereo = 2).
+        var userId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var type = unchecked((uint)ctx[CpuRegister.Rsi]);
+        var index = unchecked((uint)ctx[CpuRegister.Rdx]);
+        var length = unchecked((uint)ctx[CpuRegister.Rcx]);
+        var frequency = unchecked((uint)ctx[CpuRegister.R8]);
+        var format = unchecked((uint)ctx[CpuRegister.R9]);
+
+        if (length == 0 || length > 2048)
         {
-            Trace($"open rejected device={device} port={port} priority={priority} params=0x{paramsAddress:X16}");
-            return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+            Trace($"open rejected userId={userId} size={length} result=INVALID_SIZE");
+            return ctx.SetReturn(AudioInErrorInvalidSize);
+        }
+
+        if (format is not (0 or 2))
+        {
+            Trace($"open rejected userId={userId} format={format} result=INVALID_PARAM");
+            return ctx.SetReturn(AudioInErrorInvalidParam);
+        }
+
+        if (frequency is not (16000 or 48000))
+        {
+            Trace($"open rejected userId={userId} freq={frequency} result=INVALID_FREQ");
+            return ctx.SetReturn(AudioInErrorInvalidFreq);
+        }
+
+        if (type is not (0 or 1 or 5))
+        {
+            Trace($"open rejected userId={userId} type={type} result=INVALID_TYPE");
+            return ctx.SetReturn(AudioInErrorInvalidType);
         }
 
         // No AudioIn ports can be opened until an input backend is implemented.
-        Trace($"open device={device} port={port} priority={priority} params=0x{paramsAddress:X16} result=NOT_OPENED");
+        Trace($"open userId={userId} type={type} index={index} size={length} freq={frequency} format={format} result=NOT_OPENED");
         return ctx.SetReturn(AudioInErrorNotOpened);
     }
 

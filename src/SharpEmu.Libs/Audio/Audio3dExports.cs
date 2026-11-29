@@ -350,6 +350,32 @@ public static class Audio3dExports
     }
 
     [SysAbiExport(
+        Nid = "Im+jOoa5WAI",
+        ExportName = "sceAudio3dGetDefaultOpenParameters",
+        Target = Generation.Gen4,
+        LibraryName = "libSceAudio3d")]
+    public static int GetDefaultOpenParameters(CpuContext ctx)
+    {
+        var address = ctx[CpuRegister.Rdi];
+        if (address == 0)
+        {
+            // The reference treats a null output pointer as a successful no-op.
+            return ctx.SetReturn(0);
+        }
+
+        Span<byte> parameters = stackalloc byte[0x20];
+        BinaryPrimitives.WriteUInt64LittleEndian(parameters, 0x20);
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters[8..], 0x100);  // granularity
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters[12..], 0);     // rate: 48 kHz
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters[16..], 512);   // max objects
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters[20..], 2);     // queue depth
+        BinaryPrimitives.WriteUInt32LittleEndian(parameters[24..], 2);     // advance and push
+        return ctx.Memory.TryWrite(address, parameters)
+            ? ctx.SetReturn(0)
+            : ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(
         Nid = "XeDDK0xJWQA",
         ExportName = "sceAudio3dPortOpen",
         Target = Generation.Gen4,
@@ -628,7 +654,9 @@ public static class Audio3dExports
 
             if (!port.Objects.TryGetValue(objectId, out var obj))
             {
-                return ctx.SetReturn(Audio3dErrorInvalidObject);
+                // A batch for an object that is no longer reserved is a successful no-op
+                // in the reference; only a still-unreserved object is an error.
+                return ctx.SetReturn(0);
             }
 
             if (obj.Unreserved)
