@@ -494,6 +494,11 @@ internal sealed class GcnSampledImageDetiler(
     // spread its band copies across cores while the command thread waits.
     private const ulong ParallelDetileBytes = 1UL << 20;
     private const int ParallelDetileBands = 8;
+    private static readonly bool ParallelDetileProfileEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+    private static long _parallelDetileCalls;
+    private static long _parallelDetileBytes;
+    private static int _parallelDetileMaxBands;
 
     private static void DetileTransfer(ShadowKey key, Memory<byte> source, byte[] linear, in TileTransfer transfer,
         uint layer, bool macroLevel, uint elementBytes, uint macroBankHeight, uint macroBanks, uint macroAspect, uint tileElements)
@@ -503,6 +508,23 @@ internal sealed class GcnSampledImageDetiler(
         {
             var rows = (int)transfer.Height;
             var bands = Math.Min(Math.Min(ParallelDetileBands, Environment.ProcessorCount), rows);
+            if (ParallelDetileProfileEnabled)
+            {
+                var calls = Interlocked.Increment(ref _parallelDetileCalls);
+                Interlocked.Add(ref _parallelDetileBytes, (long)(rowBytes * (ulong)transfer.Height));
+                if (bands > _parallelDetileMaxBands)
+                {
+                    _parallelDetileMaxBands = bands;
+                }
+
+                if (calls % 64 == 0)
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][PERF] parallel-detile calls={calls} bytes=0x{Interlocked.Read(ref _parallelDetileBytes):X} " +
+                        $"max_bands={_parallelDetileMaxBands} rows={rows} width={transfer.Width}");
+                }
+            }
+
             var local = transfer;
             Parallel.For(0, bands, band =>
             {
