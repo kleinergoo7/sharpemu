@@ -169,6 +169,31 @@ public static class NetExports
         return ctx.SetReturn(0);
     }
 
+    // Clears every per-launch socket, resolver and shutdown entry and restores the
+    // loaded-module default (sockets are usable before an explicit sceNetInit).
+    internal static void ResetRuntimeState()
+    {
+        _initialized = true;
+        _pools.Clear();
+        _resolvers.Clear();
+        lock (EpollGate)
+        {
+            _epolls.Clear();
+            Monitor.PulseAll(EpollGate);
+        }
+
+        foreach (var socket in _sockets.Values)
+        {
+            socket.Dispose();
+        }
+
+        _sockets.Clear();
+        _shutdownDirections.Clear();
+        _nextPoolId = 0;
+        _nextResolverId = 0x2000;
+        _nextSocketId = 255;
+    }
+
     [SysAbiExport(
         Nid = "6Oc0bLsIYe0",
         ExportName = "sceNetGetMacAddress",
@@ -316,15 +341,10 @@ public static class NetExports
             return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
         }
 
-        // Unbound sockets report 0.0.0.0:0, matching BSD getsockname behavior.
-        // Only IPv4 endpoints are representable in the 16-byte sockaddr shape.
-        if (socket.AddressFamily != AddressFamily.InterNetwork)
-        {
-            TraceNet("socket.getsockname.unsupported", id, 0, 0, 0);
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
-        }
-
-        var endpoint = new IPEndPoint(IPAddress.Any, 0);
+        // Unbound sockets report the wildcard address of their family, matching BSD.
+        var endpoint = socket.AddressFamily == AddressFamily.InterNetworkV6
+            ? new IPEndPoint(IPAddress.IPv6Any, 0)
+            : new IPEndPoint(IPAddress.Any, 0);
         try
         {
             if (socket.LocalEndPoint is IPEndPoint local)
@@ -341,6 +361,37 @@ public static class NetExports
         {
             TraceNet("socket.getsockname.disposed", id, 0, 0, 0);
             return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+        }
+
+        if (endpoint.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            // BSD sockaddr_in6: len, family 28, port, flowinfo, 16-byte address, scope id.
+            if (capacity < 28)
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            Span<byte> sockaddr6 = stackalloc byte[28];
+            sockaddr6.Clear();
+            sockaddr6[0] = 28;
+            sockaddr6[1] = 28;
+            BinaryPrimitives.WriteUInt16BigEndian(sockaddr6.Slice(2, 2), (ushort)endpoint.Port);
+            endpoint.Address.GetAddressBytes().CopyTo(sockaddr6.Slice(8, 16));
+            BinaryPrimitives.WriteUInt32LittleEndian(sockaddr6.Slice(24, 4), unchecked((uint)endpoint.Address.ScopeId));
+
+            if (!ctx.Memory.TryWrite(nameAddress, sockaddr6))
+            {
+                return SetNetError(ctx, NetErrorFault, NetErrnoFault);
+            }
+
+            BinaryPrimitives.WriteInt32LittleEndian(lengthBuffer, 28);
+            if (!ctx.Memory.TryWrite(namelenAddress, lengthBuffer))
+            {
+                return SetNetError(ctx, NetErrorFault, NetErrnoFault);
+            }
+
+            TraceNet("socket.getsockname6", id, unchecked((ulong)endpoint.Port), 0, 0);
+            return ctx.SetReturn(0);
         }
 
         if (endpoint.AddressFamily != AddressFamily.InterNetwork)
@@ -641,6 +692,11 @@ public static class NetExports
     public static int PosixSend(CpuContext ctx)
     {
         var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (KernelSocketCompatExports.IsEmulatedSocketFd(id))
+        {
+            return KernelSocketCompatExports.PosixSend(ctx);
+        }
+
         var bufferAddress = ctx[CpuRegister.Rsi];
         var length = unchecked((int)ctx[CpuRegister.Rdx]);
         if (!_sockets.TryGetValue(id, out var socket))
