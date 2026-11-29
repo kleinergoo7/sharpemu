@@ -279,7 +279,13 @@ internal sealed class GcnSampledImageDetiler(
         if (words.Length < 2)
             return true;
         var address = ((ulong)words[0] | ((ulong)words[1] & 63) << 32) << 8;
-        if (!_reservations.ContainsKey(address) && _knownShadowAddresses.ContainsKey(address))
+        bool releasedShadow;
+        lock (_gate)
+        {
+            releasedShadow = !_reservations.ContainsKey(address) && _knownShadowAddresses.ContainsKey(address);
+        }
+
+        if (releasedShadow)
         {
             // This descriptor was normalized to scratch that reclaim has since released.
             // Re-normalize from the source rather than bind unbacked memory.
