@@ -73,6 +73,22 @@ public static class KernelPthreadCompatExports
 
     internal static void EnableNativeMutexWords() => _nativeMutexWords = true;
 
+    // Guest addresses are recreated for a relaunch; keeping entries keyed by the old
+    // VAs would hand a new title a mutex still owned by a dead thread.
+    internal static void ResetRuntimeState()
+    {
+        _mutexStates.Clear();
+        _opaqueAllocations.Clear();
+        _pthreadFastPathBusyTraced.Clear();
+        lock (_stateGate)
+        {
+            _mutexAttrStates.Clear();
+            _condStates.Clear();
+            _onceGates.Clear();
+            _condAttrStates.Clear();
+        }
+    }
+
     private sealed unsafe class PthreadMutexState
     {
         private const long WaitersBit = unchecked((long)NativeMutexWaitersBit);

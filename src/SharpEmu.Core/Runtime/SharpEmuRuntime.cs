@@ -15,6 +15,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.AppContent;
+using SharpEmu.Libs.Audio;
 using SharpEmu.Libs.SaveData;
 using SharpEmu.Libs.Fiber;
 using SharpEmu.Libs.SystemService;
@@ -215,6 +216,10 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         NpWebApiExports.ResetRuntimeState();
         NpStateCallbackState.ResetRuntimeState();
         NetCtlExports.ResetRuntimeState();
+        NetExports.ResetRuntimeState();
+        Audio3dExports.ResetRuntimeState();
+        KernelPthreadCompatExports.ResetRuntimeState();
+        KernelPthreadExtendedCompatExports.ResetRuntimeState();
         VideoOutExports.ResetRuntimeState();
         NpPartyExports.ResetRuntimeState();
         UserServiceExports.ResetRuntimeState();
