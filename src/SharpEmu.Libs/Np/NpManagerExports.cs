@@ -132,6 +132,11 @@ public static partial class NpManagerExports
             return SetReturn(ctx, NpErrorInvalidArgument);
         }
 
+        if (ctx.TargetGeneration != Generation.Gen4)
+        {
+            return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
+        }
+
         return SetReturn(ctx, NpErrorSignedOut);
     }
 
@@ -279,6 +284,13 @@ public static partial class NpManagerExports
         // matching the sibling queries. Value-returning queries (GetState,
         // HasSignedUp, GetNpReachabilityState) correctly differ by returning
         // data + OK (np_manager.cpp:641-678, 726-746).
+        if (ctx.TargetGeneration != Generation.Gen4)
+        {
+            // The offline profile behaviour is PS4-verified only (shadPS4). Do not
+            // invent a PS5 answer; report the unimplemented query instead.
+            return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
+        }
+
         // shadPS4 zeroes *account_id before returning SIGNED_OUT (np_manager.cpp:579-592).
         // Leaving the previous identity's bytes behind lets a title read a stale account
         // even though the query failed, so clear the 8-byte id like the reference.
@@ -299,6 +311,11 @@ public static partial class NpManagerExports
         if (userId == -1 || countryAddress == 0)
         {
             return SetReturn(ctx, NpErrorInvalidArgument);
+        }
+
+        if (ctx.TargetGeneration != Generation.Gen4)
+        {
+            return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
         }
 
         // Offline: SIGNED_OUT without writing the output (np_manager.cpp:487-501).
