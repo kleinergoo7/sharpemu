@@ -1104,7 +1104,16 @@ public static class KernelPthreadCompatExports
         if (state.OwnerThreadId == currentThreadId &&
             (deadlineTimestamp == 0 || state.Type is MutexTypeRecursive or MutexTypeErrorCheck))
         {
-            if (state.Type == MutexTypeRecursive)
+            // A blocking re-entry from the owning thread is granted recursively
+            // even for ErrorCheck mutexes. Titles pair every successful
+            // scePthreadMutexLock with exactly one unlock; when the re-entry
+            // fails with EDEADLK they still take the release path, which drifts
+            // the guest's own lock counter negative until a later acquisition
+            // reads as failed and is never unlocked (BF4's EA::Audio::Core mixer
+            // wedges this way). trylock keeps answering BUSY so ownership probes
+            // still work.
+            if (state.Type == MutexTypeRecursive ||
+                (state.Type == MutexTypeErrorCheck && !tryOnly))
             {
                 state.IncrementRecursion();
                 TracePthreadMutex(ctx, tryOnly ? "trylock" : "lock", mutexAddress, resolvedAddress, state, currentThreadId, (int)OrbisGen2Result.ORBIS_GEN2_OK);
@@ -1158,7 +1167,8 @@ public static class KernelPthreadCompatExports
             if (state.OwnerThreadId == currentThreadId &&
                 (deadlineTimestamp == 0 || state.Type is MutexTypeRecursive or MutexTypeErrorCheck))
             {
-                if (state.Type == MutexTypeRecursive)
+                if (state.Type == MutexTypeRecursive ||
+                    (state.Type == MutexTypeErrorCheck && !tryOnly))
                 {
                     state.RecursionCount++;
                     TracePthreadMutex(ctx, tryOnly ? "trylock" : "lock", mutexAddress, resolvedAddress, state, currentThreadId, (int)OrbisGen2Result.ORBIS_GEN2_OK);

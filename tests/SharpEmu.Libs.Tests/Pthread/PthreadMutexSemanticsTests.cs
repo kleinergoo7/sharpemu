@@ -197,6 +197,44 @@ public sealed class PthreadMutexSemanticsTests
     }
 
     [Fact]
+    public void ErrorCheckMutex_BlockingSelfLockRecursesAndBalancesUnlocks()
+    {
+        const ulong memoryBase = 0x1_0030_0000;
+        const ulong attributeAddress = memoryBase + 0x100;
+        const ulong mutexAddress = memoryBase + 0x200;
+        var memory = new AllocatingCpuMemory(memoryBase, 0x4000);
+        var context = new CpuContext(memory, Generation.Gen5);
+        context[CpuRegister.Rdi] = attributeAddress;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexattrInit(context));
+        context[CpuRegister.Rsi] = 1; // PTHREAD_MUTEX_ERRORCHECK.
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexattrSettype(context));
+        context[CpuRegister.Rdi] = mutexAddress;
+        context[CpuRegister.Rsi] = attributeAddress;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexInit(context));
+
+        // A blocking re-entry from the owner is granted and must be unlocked
+        // once per acquisition, matching the guest's own lock counter.
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexLock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexLock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+
+        // Ownership probes still see BUSY while the owner holds the mutex.
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexLock(context));
+        Assert.Equal(
+            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY,
+            KernelPthreadCompatExports.PthreadMutexTrylock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+
+        // Two balanced releases leave the mutex free for the next acquisition.
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexTrylock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexDestroy(context));
+        context[CpuRegister.Rdi] = attributeAddress;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexattrDestroy(context));
+    }
+
+    [Fact]
     public void AdaptiveMutex_SelfLockIsIdempotent()
     {
         const ulong memoryBase = 0x1_0000_0000;
