@@ -233,6 +233,84 @@ internal static class KernelSocketCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    internal static int PosixSend(CpuContext ctx)
+    {
+        const int msgDontRoute = 0x4;
+        const int msgDontWait = 0x80;
+        const int msgNoSignal = 0x20000;
+
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        var bufferAddress = ctx[CpuRegister.Rsi];
+        var length = ctx[CpuRegister.Rdx];
+        var flags = unchecked((int)ctx[CpuRegister.Rcx]);
+
+        if (!TryGetEmulatedSocketState(fd, out var state) || state is null)
+        {
+            return PosixSocketFailure(ctx, 9);
+        }
+
+        if (state.Type != 2 || state.DatagramSocket is null)
+        {
+            return PosixSocketFailure(ctx, 41);
+        }
+
+        if (length > int.MaxValue)
+        {
+            return PosixSocketFailure(ctx, 40);
+        }
+
+        if (length != 0 && bufferAddress == 0)
+        {
+            return PosixSocketFailure(ctx, 14);
+        }
+
+        const int supportedFlags = msgDontRoute | msgDontWait | msgNoSignal;
+        if ((flags & ~supportedFlags) != 0)
+        {
+            return PosixSocketFailure(ctx, 45);
+        }
+
+        var payload = GC.AllocateUninitializedArray<byte>(checked((int)length));
+        if (payload.Length != 0 && !ctx.Memory.TryRead(bufferAddress, payload))
+        {
+            return PosixSocketFailure(ctx, 14);
+        }
+
+        var socketFlags = (flags & msgDontRoute) != 0 ? SocketFlags.DontRoute : SocketFlags.None;
+        var socket = state.DatagramSocket;
+        var restoreBlocking = false;
+        var priorBlocking = socket.Blocking;
+        try
+        {
+            if ((flags & msgDontWait) != 0 && priorBlocking)
+            {
+                socket.Blocking = false;
+                restoreBlocking = true;
+            }
+
+            var sent = socket.Send(payload, socketFlags);
+            LogNet($"send: fd={fd} len={length} sent={sent} flags=0x{flags:X}");
+            return ctx.SetReturn(sent, typeof(long));
+        }
+        catch (SocketException exception)
+        {
+            var errno = MapSocketErrorToPosixErrno(exception.SocketErrorCode);
+            LogNet($"send failed: fd={fd} len={length} socket_error={exception.SocketErrorCode} errno={errno}");
+            return PosixSocketFailure(ctx, errno);
+        }
+        catch (ObjectDisposedException)
+        {
+            return PosixSocketFailure(ctx, 9);
+        }
+        finally
+        {
+            if (restoreBlocking)
+            {
+                try { socket.Blocking = priorBlocking; } catch (SocketException) { }
+            }
+        }
+    }
+
     internal static int PosixSendTo(CpuContext ctx)
     {
         const int msgDontRoute = 0x4;

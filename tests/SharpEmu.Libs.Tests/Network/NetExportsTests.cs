@@ -95,6 +95,45 @@ public sealed class NetExportsTests
     }
 
     [Fact]
+    public void Getsockname_ReportsAnIpv6Sockaddr()
+    {
+        var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
+        var context = new CpuContext(memory, Generation.Gen5);
+        context[CpuRegister.Rsi] = 28; // AF_INET6
+        context[CpuRegister.Rdx] = 2;  // SOCK_DGRAM
+        context[CpuRegister.Rcx] = 17; // UDP
+        Assert.Equal(0, NetExports.NetSocket(context));
+        var socket = context[CpuRegister.Rax];
+
+        try
+        {
+            const ulong nameAddress = 0x1_0000_0100;
+            const ulong lengthAddress = 0x1_0000_0200;
+            Span<byte> length = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(length, 28);
+            Assert.True(memory.TryWrite(lengthAddress, length));
+
+            context[CpuRegister.Rdi] = socket;
+            context[CpuRegister.Rsi] = nameAddress;
+            context[CpuRegister.Rdx] = lengthAddress;
+            Assert.Equal(0, NetExports.NetGetsockname(context));
+
+            Span<byte> writtenLength = stackalloc byte[4];
+            Assert.True(memory.TryRead(lengthAddress, writtenLength));
+            Assert.Equal(28, BinaryPrimitives.ReadInt32LittleEndian(writtenLength));
+
+            Span<byte> sockaddr = stackalloc byte[28];
+            Assert.True(memory.TryRead(nameAddress, sockaddr));
+            Assert.Equal(28, sockaddr[0]);
+            Assert.Equal(28, sockaddr[1]);
+        }
+        finally
+        {
+            CloseSocket(context, socket);
+        }
+    }
+
+    [Fact]
     public void Shutdown_ValidatesArgumentsAndIsIdempotent()
     {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
@@ -306,13 +345,13 @@ public sealed class NetExportsTests
     }
 
     [Fact]
-    public void Getsockname_Ipv6ReturnsExplicitError()
+    public void Getsockname_Ipv6RejectsAShortBuffer()
     {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
         context[CpuRegister.Rdi] = 0;
         context[CpuRegister.Rsi] = 28; // AF_INET6
-        context[CpuRegister.Rdx] = 2; // SOCK_DGRAM
+        context[CpuRegister.Rdx] = 2;  // SOCK_DGRAM
         context[CpuRegister.Rcx] = 17; // UDP
         Assert.Equal(0, NetExports.NetSocket(context));
         var socket = context[CpuRegister.Rax];
@@ -325,24 +364,11 @@ public sealed class NetExportsTests
             BinaryPrimitives.WriteInt32LittleEndian(length, 16);
             Assert.True(memory.TryWrite(namelenAddress, length));
 
-            var previousLog = Environment.GetEnvironmentVariable("SHARPEMU_LOG_NET");
-            Environment.SetEnvironmentVariable("SHARPEMU_LOG_NET", "1");
-            var writer = new StringWriter();
-            var previousError = Console.Error;
-            Console.SetError(writer);
-            try
-            {
-                context[CpuRegister.Rdi] = socket;
-                context[CpuRegister.Rsi] = nameAddress;
-                context[CpuRegister.Rdx] = namelenAddress;
-                Assert.Equal(unchecked((int)0x80410116), NetExports.NetGetsockname(context));
-                Assert.Contains("getsockname.unsupported", writer.ToString());
-            }
-            finally
-            {
-                Console.SetError(previousError);
-                Environment.SetEnvironmentVariable("SHARPEMU_LOG_NET", previousLog);
-            }
+            context[CpuRegister.Rdi] = socket;
+            context[CpuRegister.Rsi] = nameAddress;
+            context[CpuRegister.Rdx] = namelenAddress;
+            // An IPv6 sockaddr needs 28 bytes; the 16-byte IPv4 shape is rejected.
+            Assert.Equal(unchecked((int)0x80410116), NetExports.NetGetsockname(context));
         }
         finally
         {
