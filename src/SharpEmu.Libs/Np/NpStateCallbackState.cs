@@ -100,7 +100,9 @@ internal static class NpStateCallbackState
         {
             if (CallbackA.Count >= 16)
             {
-                return AlreadyRegistered;
+                // No duplicate was supplied; the table is full. Report the NP callback
+                // capacity error instead of claiming the caller already registered it.
+                return CallbackMax;
             }
 
             var id = ++_nextCallbackId;
@@ -180,6 +182,8 @@ internal static class NpStateCallbackState
     }
 
     internal static int AlreadyRegistered => unchecked((int)0x80550008);
+
+    internal static int CallbackMax => unchecked((int)0x8055001D);
 
     internal static int NotRegistered => unchecked((int)0x80550009);
 
