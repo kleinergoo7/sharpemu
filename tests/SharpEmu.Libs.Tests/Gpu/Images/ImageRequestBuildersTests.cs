@@ -788,6 +788,43 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void DepthTarget_UnboundStencilWithAlwaysCompareBuildsDepthOnly()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        // STENCIL_ENABLE=1 with ALWAYS compare and no clear does not touch the plane, so a
+        // stale format bit must not fault the draw.
+        var words = RegisterWords.Depth(Base, 64, 64) with
+        {
+            StencilInfo = 1u,
+            DepthControl = (2u | 4u | (7u << 4) | 1u | (7u << 8)),
+        };
+        var resolution = ImageRequestBuilders.DepthTarget(words, _vulkan.DeviceInfo);
+
+        Assert.NotNull(resolution);
+        Assert.False(resolution.Value.HasStencil);
+        Assert.Empty(fatal.Messages);
+    }
+
+    [Fact]
+    public void DepthTarget_UsesTheReadBaseWhenControlDisablesWrites()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var readBase = Base;
+        var writeBase = Base + 0x10000;
+        // The view bit allows writes but DEPTH_WRITE_ENABLE is clear; no store happens.
+        var words = RegisterWords.Depth(readBase, 64, 64) with
+        {
+            ZWriteBase = writeBase,
+            DepthControl = (2u | (7u << 4)),
+        };
+        var result = ImageRequestBuilders.DepthTarget(words, _vulkan.DeviceInfo);
+
+        Assert.NotNull(result);
+        Assert.Equal(readBase, result.Value.DepthAddress);
+    }
+
+    [Fact]
     public void DepthTarget_UnboundStencilWithHtileBuildsADepthOnlyHtileTarget()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
