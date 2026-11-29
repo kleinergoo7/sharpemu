@@ -63,6 +63,30 @@ public sealed class GnmLoader
             _segments[i] = MemoryMarshal.Read<ProgramHeader>(header);
         }
 
+        if (ElfHeader.Type == 0xFE00)
+        {
+            // ET_SCE_EXEC carries absolute segment addresses and an absolute
+            // entry point; GnmSelfLoader maps such an image with base zero.
+            // A container that is actually relative would map over the zero
+            // page and jump outside the image, so reject it here with a clear
+            // diagnostic instead of silently mis-mapping it.
+            var loadSegments = _segments
+                .Where(segment => segment.Type == (uint)ProgramHeaderType.Load && segment.MemorySize != 0)
+                .ToArray();
+            var entry = ElfHeader.EntryPoint;
+            var hasAbsoluteEntry = loadSegments.Any(segment =>
+                entry >= segment.VirtualAddress &&
+                entry - segment.VirtualAddress < segment.MemorySize);
+            if (loadSegments.Length == 0 ||
+                loadSegments.Min(segment => segment.VirtualAddress) == 0 ||
+                !hasAbsoluteEntry)
+            {
+                throw new InvalidDataException(
+                    "An ET_SCE_EXEC image must use absolute segment addresses and an " +
+                    "absolute entry point inside a loadable segment.");
+            }
+        }
+
         var payloads = new List<Payload>();
         for (var i = 0; i < payloadCount; i++)
         {
