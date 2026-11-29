@@ -55,6 +55,12 @@ internal static class ResidentImageBacking
             return false;
         }
 
+        // A range outside the ordinary backing map can still be PRT-resident.
+        if (KernelMemoryCompatExports.TryReadPrtBacking(backing, address, destination))
+        {
+            return true;
+        }
+
         // Zero-fill only when no byte of the range is backed. A range with an
         // unbacked head but a backed tail still holds real bytes, so it falls
         // through to the per-page upload fallback instead of being cleared whole.
@@ -145,9 +151,15 @@ internal static class ResidentImageBacking
     internal static bool TryReadResidentPrefix(IGuestBackedSpace backing, ulong address, Span<byte> destination, bool allowHoles)
     {
         var size = (ulong)destination.Length;
-        if (size == 0 || !backing.IsBackedRange(address, 1))
+        if (size == 0)
         {
             return false;
+        }
+
+        if (!backing.IsBackedRange(address, 1))
+        {
+            // The prefix has no ordinary backing; a PRT-resident range is still readable.
+            return KernelMemoryCompatExports.TryReadPrtBacking(backing, address, destination);
         }
 
         var resident = true;
@@ -161,7 +173,12 @@ internal static class ResidentImageBacking
                 return false;
             }
 
-            if (!backed)
+            if (!backed && KernelMemoryCompatExports.TryReadPrtBacking(backing, address + offset, target))
+            {
+                // A PRT-resident page outside the backing map holds real texels.
+                resident = false;
+            }
+            else if (!backed)
             {
                 resident = false;
                 target.Clear();
