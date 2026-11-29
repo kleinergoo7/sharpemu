@@ -172,6 +172,22 @@ public sealed partial class GpuCommandInterpreter
                 }
                 else
                 {
+                    // BF4 submits the 0x1B cache action on the 64-bit
+                    // type-0x04/index-5 label write. No in-repo specification
+                    // names 0x1B, so only that observed, interrupt-free tuple
+                    // is decoded; every other 0x1B tuple stays fatal instead of
+                    // silently inheriting the 0x38 writeback arms above.
+                    if (cacheAction == 0x1B)
+                    {
+                        if (eopEventType == 0x04 && eventIndex == 0x05 && !withInterrupt)
+                        {
+                            Write64(destination, value, withWriteBack: true, withInterrupt, eventId, interruptContextId);
+                            return;
+                        }
+
+                        break;
+                    }
+
                     switch (cacheAction)
                     {
                         case 0x00:
@@ -208,9 +224,6 @@ public sealed partial class GpuCommandInterpreter
                             }
 
                             break;
-                        // BF4 submits the 0x1B cache action with the same 64-bit
-                        // type-0x04/index-5 label write as 0x38.
-                        case 0x1B:
                         case 0x38:
                             switch (eopEventType)
                             {
