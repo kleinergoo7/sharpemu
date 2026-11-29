@@ -1457,6 +1457,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 var snapshotFormat = DisplayFormatRule.TryDecode(displayBuffer.PixelFormat, out var displayFormat)
                     ? GetPresentationSnapshotFormat(displayFormat.HostFormat)
                     : GetPresentationSnapshotFormat(source.Backing.Format);
+                // A raw vkCmdCopyImage requires matching texel block sizes. If the registered
+                // display format has a different element size than the cached image, keep the
+                // source format; interpreting the bytes with the wrong texel size is worse
+                // than presenting them in the computed channel order.
+                if (ViewFormatRules.BlockBytes(snapshotFormat) != ViewFormatRules.BlockBytes(source.Backing.Format))
+                {
+                    snapshotFormat = source.Backing.Format;
+                }
                 snapshot = CreateGuestFlipSnapshot(snapshotFormat,
                     extent.Width, extent.Height, displayBuffer.Address, version);
                 source.Transition(AccessFlags.TransferReadBit, null, commandBuffer);
