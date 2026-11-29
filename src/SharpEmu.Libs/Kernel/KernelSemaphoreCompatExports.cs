@@ -195,7 +195,14 @@ public static class KernelSemaphoreCompatExports
         uint timeoutUsec,
         string operationName)
     {
-        var takeLatePost = _posixTimedWait;
+        // A timed wait that woke because its deadline expired can still race a
+        // post that landed just before the resume. FreeBSD's sem_timedwait
+        // re-checks the count after the timeout and takes a unit posted in that
+        // window; the raw kernel wait has the same "wake wins over deadline"
+        // ordering. Give the last waiter that token instead of failing the wait:
+        // the guest's next step would otherwise clear the semaphore and drop
+        // the wakeup.
+        var takeLatePost = true;
         var libc = _posixLibcCall;
         lock (semaphore.Gate)
         {
@@ -738,28 +745,16 @@ public static class KernelSemaphoreCompatExports
             timeoutUsec = (uint)Math.Min(remainingUsec, uint.MaxValue);
         }
 
-        _posixTimedWait = true;
-        try
-        {
-            return WaitSemaphoreCore(
-                ctx,
-                semaphore,
-                handle,
-                needCount: 1,
-                hasTimeout: true,
-                timeoutAddress: 0,
-                timeoutUsec,
-                "sem_timedwait");
-        }
-        finally
-        {
-            _posixTimedWait = false;
-        }
+        return WaitSemaphoreCore(
+            ctx,
+            semaphore,
+            handle,
+            needCount: 1,
+            hasTimeout: true,
+            timeoutAddress: 0,
+            timeoutUsec,
+            "sem_timedwait");
     }
-
-    // Set while sem_timedwait runs KernelWaitSema, so a timed-out wait follows libc (see ResumeWait).
-    [ThreadStatic]
-    private static bool _posixTimedWait;
 
     [SysAbiExport(
         Nid = "IKP8typ0QUk",
