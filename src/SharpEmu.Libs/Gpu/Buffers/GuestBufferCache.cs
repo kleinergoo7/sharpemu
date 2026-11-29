@@ -1704,6 +1704,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private const long RetirementReviewMilliseconds = 200;
     private long _nextRetirementReview;
+    // Measures the actual cadence of the 200 ms review gate and the scan length, so a
+    // regression in the gate is visible instead of being inferred from frame times.
+    private static readonly bool RetirementProfileEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+    private long _lastRetirementReview;
+    private long _retirementReviews;
+    private long _retirementGapMax;
+    private long _retirementScanTicksMax;
 
     public void RunGarbageCollector(bool force = false)
     {
@@ -1724,6 +1732,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
         _nextRetirementReview = now + RetirementReviewMilliseconds;
+        var scanStarted = RetirementProfileEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         var dirtyBuffers = new List<ResourceSlotIdentifier>();
         var copies = new List<DownloadPiece>();
@@ -1759,6 +1768,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             return ++retireCount == retirement.MaximumBufferCount;
         });
+
+        if (RetirementProfileEnabled)
+        {
+            var gap = _lastRetirementReview == 0 ? 0 : now - _lastRetirementReview;
+            _lastRetirementReview = now;
+            if (gap > _retirementGapMax)
+            {
+                _retirementGapMax = gap;
+            }
+
+            var scanTicks = System.Diagnostics.Stopwatch.GetTimestamp() - scanStarted;
+            if (scanTicks > _retirementScanTicksMax)
+            {
+                _retirementScanTicksMax = scanTicks;
+            }
+
+            var reviews = ++_retirementReviews;
+            if (reviews % 64 == 0)
+            {
+                var scanMs = _retirementScanTicksMax * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Console.Error.WriteLine(
+                    $"[GPU][PERF] buffer-retirement reviews={reviews} target_ms={RetirementReviewMilliseconds} " +
+                    $"max_gap_ms={_retirementGapMax} max_scan_ms={scanMs:F2} registered_bytes=0x{_registry.RegisteredBytes:X} " +
+                    $"retired={retireCount} pending_copies={copies.Count}");
+            }
+        }
         if (dirtyBuffers.Count == 0)
         {
             return;
