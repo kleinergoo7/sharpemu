@@ -36,6 +36,22 @@ public static class KernelPthreadExtendedCompatExports
     private static long _nextSyntheticRwlockHandleId = 1;
     private static long _nextSyntheticPthreadAttrHandleId = 1;
     private static long _nextSyntheticRwlockAttrHandleId = 1;
+    internal static void ResetRuntimeState()
+    {
+        lock (_stateGate)
+        {
+            _threadStates.Clear();
+            _attrStates.Clear();
+            _rwlockStates.Clear();
+        }
+
+        _tlsKeys.Clear();
+        _nextTlsKey = 1;
+        _nextSyntheticRwlockHandleId = 1;
+        _nextSyntheticPthreadAttrHandleId = 1;
+        _nextSyntheticRwlockAttrHandleId = 1;
+    }
+
     private static readonly bool _strictRwlockWriterPreference =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_STRICT_RWLOCK_WRITER_PREFERENCE"), "1", StringComparison.Ordinal);
 
