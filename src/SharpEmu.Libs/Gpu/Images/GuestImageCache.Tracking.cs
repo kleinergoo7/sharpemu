@@ -686,6 +686,20 @@ public sealed partial class GuestImageCache
     // so such an image is not published, unless a raw binding about to be written is exactly the image's
     // range. A formatted write takes the ownership of the whole images under it too, which then publish as
     // well. The buffer is obtained outside the lock; contents that cannot be copied are lost as before.
+    private static readonly int ImagePublishTraceLines = int.TryParse(
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_IMAGE_PUBLISH"), out var publishLines) && publishLines > 0 ? publishLines : 0;
+    private static int _imagePublishTraces;
+
+    private static void TracePublishSkip(ResourceSlotIdentifier imageIdentifier, CachedImage image,
+        in GuestSpan range, ulong address, ulong size, bool newer)
+    {
+        if (Interlocked.Increment(ref _imagePublishTraces) > ImagePublishTraceLines) return;
+        Console.Error.WriteLine($"[PUBLISH] skipped image=0x{range.Address:X}+0x{range.Size:X} " +
+            $"request=0x{address:X}+0x{size:X} slot={imageIdentifier.Index}:{imageIdentifier.Generation} " +
+            $"safeToDownload={(image.SafeToDownload ? 1 : 0)} rawWriteAfterGpuWrite={(image.RawWriteAfterGpuWrite ? 1 : 0)} " +
+            $"newerHandedOver={(newer ? 1 : 0)}");
+    }
+
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
     {
         var published = false;
@@ -698,10 +712,24 @@ public sealed partial class GuestImageCache
                 var range = image.Description.Data;
                 var exact = exactImages && address == range.Address && size == range.Size;
                 if (image.IsGpuModified && image.Overlaps(address, size) &&
-                    (wholeImages || exact || address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image))
+                    (wholeImages || exact || address > range.Address || address + size < range.Address + range.Size))
                 {
-                    (partlyWritten ??= []).Add(imageIdentifier);
+                    var trace = ImagePublishTraceLines != 0;
+                    if (image.SafeToDownload && !image.RawWriteAfterGpuWrite)
+                    {
+                        if (!HasNewerHandedOverImage(imageIdentifier, image))
+                        {
+                            (partlyWritten ??= []).Add(imageIdentifier);
+                            continue;
+                        }
+
+                        if (trace)
+                            TracePublishSkip(imageIdentifier, image, range, address, size, newer: true);
+                    }
+                    else if (trace)
+                    {
+                        TracePublishSkip(imageIdentifier, image, range, address, size, newer: false);
+                    }
                 }
             }
 

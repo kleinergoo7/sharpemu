@@ -90,6 +90,38 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public static bool PublishCopySourceImages { get; set; }
 
+    // Bounded trace of large command copies: which path ran and whether either end is a GPU image.
+    private static readonly int CopyTraceLines = int.TryParse(
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_LARGE_COPIES"), out var copyLines) && copyLines > 0 ? copyLines : 0;
+    private static readonly ulong CopyTraceThreshold = ParseCopyThreshold();
+    private static int _copyTraces;
+
+    // Decimal bytes, or hexadecimal with an optional 0x prefix.
+    private static ulong ParseCopyThreshold()
+    {
+        var raw = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_LARGE_COPIES_MIN");
+        if (string.IsNullOrWhiteSpace(raw)) return 1UL << 20;
+        if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return ulong.TryParse(raw.AsSpan(2), System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out var hex) && hex > 0 ? hex : 1UL << 20;
+        return ulong.TryParse(raw, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var value) && value > 0 ? value : 1UL << 20;
+    }
+
+    private static bool LargeCopyTracing => CopyTraceLines != 0;
+
+    private static void TraceLargeCopy(string path, ulong dstVaddr, ulong srcVaddr, ulong size,
+        in ImageRegionInfo srcRegion, in ImageRegionInfo dstRegion, bool gpuDirtySrc, bool gpuDirtyDst)
+    {
+        if (CopyTraceLines == 0 || size < CopyTraceThreshold) return;
+        if (Interlocked.Increment(ref _copyTraces) > CopyTraceLines) return;
+        Console.Error.WriteLine($"[COPY] path={path} src=0x{srcVaddr:X} dst=0x{dstVaddr:X} size=0x{size:X} " +
+            $"srcImageBytes={(srcRegion.GpuImageBytes ? 1 : 0)} dstImageBytes={(dstRegion.GpuImageBytes ? 1 : 0)} " +
+            $"srcCpuImage={(srcRegion.ImageBytes ? 1 : 0)} dstCpuImage={(dstRegion.ImageBytes ? 1 : 0)} " +
+            $"gpuDirtySrc={(gpuDirtySrc ? 1 : 0)} gpuDirtyDst={(gpuDirtyDst ? 1 : 0)} " +
+            $"publishSources={(PublishCopySourceImages ? 1 : 0)}");
+    }
+
     public GuestBufferCache(
         GpuDeviceInfo device,
         SubmissionScheduler scheduler,
@@ -896,6 +928,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (srcMemory && dstMemory && !HasGpuDirtyBytes(srcVaddr, size) && !HasGpuDirtyBytes(dstVaddr, size) &&
             !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
         {
+            TraceLargeCopy("host-memcpy", dstVaddr, srcVaddr, size, srcRegion, dstRegion, false, false);
             if (dstRegion.ImageBytes)
             {
                 images.InvalidateMemory(dstVaddr, size);
@@ -935,6 +968,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             images.InvalidateMemoryFromGpu(dstVaddr, size);
         }
 
+        if (LargeCopyTracing && size >= CopyTraceThreshold)
+        {
+            TraceLargeCopy("gpu-copy", dstVaddr, srcVaddr, size, srcRegion, dstRegion,
+                srcMemory && HasGpuDirtyBytes(srcVaddr, size), dstMemory && HasGpuDirtyBytes(dstVaddr, size));
+        }
         var srcId = srcMemory ? FindBuffer(srcVaddr, size) : default;
         var dstId = dstMemory ? FindBuffer(dstVaddr, size) : default;
         var (src, srcOffset) = srcMemory ? ObtainBuffer(srcVaddr, size, false, true, srcId) : (_gds, srcVaddr);
