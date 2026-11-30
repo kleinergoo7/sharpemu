@@ -75,6 +75,8 @@ public static class GcnImageDescriptor
         LinearPitches.Clear();
         DepthTargets.Clear();
         ReportedDepthCopies.Clear();
+        ReportedBlockVolumes.Clear();
+        Volatile.Write(ref _blockVolumeReports, 0);
         InvalidateNormalizations(NormalizationInvalidation.Reset);
     }
 
@@ -110,6 +112,22 @@ public static class GcnImageDescriptor
         var changed = !ColorTargets.TryGetValue(address, out var previous) || previous with { Words = layout.Words } != layout;
         ColorTargets[address] = layout;
         return changed;
+    }
+
+    private static readonly ConcurrentDictionary<(ulong Address, uint Bytes), byte> ReportedBlockVolumes = new();
+    private static int _blockVolumeReports;
+
+    // A block element sizes a slice through TileGeometry, not through the row pitch, so such a
+    // volume keeps the extent-derived request; say so once per address instead of silently.
+    private static void ReportBlockVolume(ulong address, uint bytes)
+    {
+        if (!GnmDiagnostics.Log || Volatile.Read(ref _blockVolumeReports) >= 32)
+            return;
+        if (!ReportedBlockVolumes.TryAdd((address, bytes), 0))
+            return;
+        Interlocked.Increment(ref _blockVolumeReports);
+        Console.Error.WriteLine($"[GNMMODE][TRACE] Linear-repacked volume with a block element keeps the extent pitch: " +
+            $"address=0x{address:X} elementBytes={bytes}.");
     }
 
     internal static bool TryResolveColorCopy(ulong source, ulong destination, ulong size,
@@ -252,8 +270,20 @@ public static class GcnImageDescriptor
     {
         var pitched = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
         var pitchedRequest = pitched.Request;
-        var size = (pitch + (ulong)element.TexelWidth - 1) / element.TexelWidth *
-            ((height + (ulong)element.TexelHeight - 1) / element.TexelHeight) * element.Bytes;
+        // A volume stores one such row-major slice per depth level; the guest span and the
+        // first mip cover all of them. A 2D image has depth 1 and is unchanged.
+        var depth = pitchedRequest.Description.IsVolume ? pitchedRequest.Description.Extent.Depth : 1u;
+        // The transfer sizes a slice from the element layout; a block-compressed element would give
+        // two different slice sizes for one descriptor, so a volume keeps the plain element path.
+        if (pitchedRequest.Description.IsVolume &&
+            (element.TexelWidth != 1 || element.TexelHeight != 1))
+        {
+            ReportBlockVolume(baseAddress, element.Bytes);
+            return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
+        }
+        var elementsWide = (pitch + (ulong)element.TexelWidth - 1) / element.TexelWidth;
+        var elementsHigh = (height + (ulong)element.TexelHeight - 1) / element.TexelHeight;
+        var size = checked(elementsWide * elementsHigh * depth * element.Bytes);
         pitchedRequest.Description.Pitch = pitch;
         pitchedRequest.Description.Data = new GuestSpan(baseAddress, size);
         pitchedRequest.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = size, Pitch = pitch, Height = height };
@@ -365,7 +395,8 @@ public static class GcnImageDescriptor
             failure = "gcn-atc-unimplemented";
         else if (((words[6] >> 21) & 1) != 0 && !depthTarget)
             failure = "gcn-compressed-metadata-unimplemented";
-        else if (linearRepack && (type != 9 || baseArray != 0 || lastArray != 0))
+        // A linear-repacked volume also carries its own row stride; its depth lives in W4.
+        else if (linearRepack && (type is not (9 or VolumeImageType) || baseArray != 0 || lastArray != 0))
             failure = $"gcn-linear-pitch-mismatch:{pitch}";
         else if (type is 11 or 12 or 13 && baseArray > lastArray)
             failure = $"gcn-invalid-array-range:{baseArray}-{lastArray}";
