@@ -12,24 +12,32 @@ public sealed unsafe partial class GuestImageCache
     internal void SaveDiagnosticImage(CachedImage image, string path, bool pssrCapture = false)
     {
         var backing = image.Backing;
-        var depthFormat = pssrCapture ? DepthFormatRule.AspectTransferFormat(backing.Format) : Format.Undefined;
+        // A depth image has no colour bytes; the depth aspect is the only readable one.
+        var depthFormat = DepthFormatRule.AspectTransferFormat(backing.Format);
         var depth = depthFormat != Format.Undefined;
         var format = depth ? depthFormat : backing.Format;
         var bytesPerPixel = depth ? DepthFormatRule.AspectTransferBytes(backing.Format) : format switch
         {
             Format.R16G16B16A16Sfloat => 8u,
             Format.R32Sfloat => 4u,
-            Format.R16G16Sfloat or Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 or
-                Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb when pssrCapture => 4u,
+            Format.R16G16Sfloat or Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 => 4u,
+            Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or
+                Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb => 4u,
             Format.R16Sfloat => 2u,
             Format.R32G32B32A32Sfloat => 16u,
             _ => 0u,
         };
-        var size = (ulong)backing.Extent.Width * backing.Extent.Height * backing.Extent.Depth * bytesPerPixel;
+        // Level 0 of every array layer (every cube face) or of a volume; later levels are not dumped.
+        var volume = backing.ImageType == ImageType.Type3D;
+        var copyDepth = volume ? backing.Extent.Depth : 1u;
+        var copyLayers = volume ? 1u : backing.Layers;
+        var size = (ulong)backing.Extent.Width * backing.Extent.Height * copyDepth * copyLayers * bytesPerPixel;
         if (bytesPerPixel == 0 || size == 0 || size > 128 * 1024 * 1024 ||
-            backing.Samples != 1 || backing.Layers != 1 || backing.MipLevels != 1 || backing.SubresourceStates != null)
+            backing.Samples != 1 || backing.SubresourceStates != null)
         {
-            Console.Error.WriteLine($"[GPU][WARN] ImageSnapshot unsupported path={path} format={backing.Format} size={size} layers={backing.Layers} levels={backing.MipLevels} samples={backing.Samples}.");
+            Console.Error.WriteLine($"[GPU][WARN] ImageSnapshot unsupported path={path} format={backing.Format} size={size} " +
+                $"layers={backing.Layers} levels={backing.MipLevels} samples={backing.Samples} " +
+                $"subresources={(backing.SubresourceStates?.Count ?? 0)}.");
             return;
         }
         if (pssrCapture && (backing.State.Layout != ImageLayout.General || (backing.Usage & ImageUsageFlags.TransferSrcBit) == 0))
@@ -42,14 +50,16 @@ public sealed unsafe partial class GuestImageCache
         var manifest = System.Text.Json.JsonSerializer.Serialize(new
         {
             Address = $"0x{image.Description.Data.Address:X16}", Format = format.ToString(),
-            backing.Extent.Width, backing.Extent.Height, backing.Extent.Depth,
+            backing.Extent.Width, backing.Extent.Height, Depth = copyDepth, Layers = copyLayers,
+            Levels = 1, ImageLevels = backing.MipLevels,
             BytesPerPixel = bytesPerPixel, Size = size, Tick = _scheduler.CurrentTick,
         });
         var download = new GpuBuffer(_device, _scheduler, GpuBufferUsage.Download, 0, BufferUsageFlags.TransferDstBit, size);
         var copy = new BufferImageCopy
         {
-            ImageSubresource = new ImageSubresourceLayers(depth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit, 0, 0, 1),
-            ImageExtent = backing.Extent,
+            ImageSubresource = new ImageSubresourceLayers(depth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
+                0, 0, copyLayers),
+            ImageExtent = new Extent3D(backing.Extent.Width, backing.Extent.Height, copyDepth),
         };
         _scheduler.EndRendering();
         CommandBuffer command;

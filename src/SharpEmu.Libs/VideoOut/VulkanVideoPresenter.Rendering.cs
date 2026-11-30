@@ -1609,7 +1609,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth)
         {
-            if (_preparation?.StencilStorageImages is not null || _preparation?.FeedbackSnapshots is not null || _snapshotPixelHash != 0)
+            if (_preparation?.StencilStorageImages is not null || _preparation?.FeedbackSnapshots is not null || _snapshotPixelHashes.Length != 0)
                 return false;
             foreach (var texture in ((PreparedStageBindings)stage).Textures)
             {
