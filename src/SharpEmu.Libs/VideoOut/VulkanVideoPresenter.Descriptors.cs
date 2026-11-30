@@ -842,6 +842,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var description = cached.Description;
                 var line =
                     $"TextureBinding stage={program.Stage} hash=0x{program.Hash:X16} index={index} " +
+                    $"src={image.Source} " +
                     $"address=0x{new TextureDescriptorWords(words).BaseAddress:X16} " +
                     $"descriptor={descriptor.BaseAddress:X16} size={descriptor.Width + 1}x{descriptor.Height + 1} " +
                     $"format={(uint)descriptor.Format} tile={(uint)descriptor.TileMode} " +
@@ -2002,10 +2003,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 views = Scratch.Buffers.Rent(info.Buffers.Count);
                 prepared.Descriptors.Buffers = views;
             }
+            var traceBuffers = Presenter.ShouldTraceBufferBindings();
             for (var index = 0; index < views.Length; index++)
             {
                 var (descriptor, bufferIdentifier, mappedSize) = prepared.BufferSources[index];
                 views[index] = BindStorageBuffer(in descriptor, info.Buffers[index], program, index, bufferIdentifier, mappedSize, out var memoryOffset);
+                if (traceBuffers && ShouldLogBufferBinding(program.Hash, index, descriptor.Address, descriptor.Stride, views[index].Range))
+                {
+                    Console.Error.WriteLine(
+                        $"BufferBinding stage={program.Stage} hash=0x{program.Hash:X16} index={index} " +
+                        $"address=0x{descriptor.Address:X16} mapped=0x{mappedSize:X} stride={descriptor.Stride} " +
+                        $"bytes={views[index].Range}");
+                }
                 var dword = layout.MemoryOffsetDword + (uint)index / 4;
                 var shift = ((uint)index % 4) * 8;
                 shaderData[dword] |= memoryOffset << (int)shift;
@@ -2223,6 +2232,128 @@ internal static unsafe partial class VulkanVideoPresenter
                 binding.CachedImage = image;
                 binding.Image = image.Backing.Handle;
             }
+
+            MaybeLogBindingManifest(prepared);
+        }
+
+        // One line per distinct binding: buffers are bound every draw.
+        private static readonly HashSet<(ulong Hash, int Index, ulong Address, uint Stride, ulong Range)> LoggedBufferBindings = new();
+        private const int BufferBindingTraceLimit = 256;
+
+        private static bool ShouldLogBufferBinding(ulong hash, int index, ulong address, uint stride, ulong range)
+        {
+            lock (LoggedBufferBindings)
+            {
+                if (LoggedBufferBindings.Count >= BufferBindingTraceLimit) return false;
+                return LoggedBufferBindings.Add((hash, index, address, stride, range));
+            }
+        }
+
+        // Bounded per-draw binding manifest: the same draw the image snapshot sees, with the views.
+        private static readonly ulong[] BindingManifestHashes = ParseHashList("SHARPEMU_LOG_SHADER_BINDINGS");
+        private static readonly Dictionary<ulong, int> BindingManifestDraws = new();
+        private static int _bindingManifestSequence;
+        // Draws per hash to describe; a steady-state frame is far past the first two.
+        private static readonly int BindingManifestDrawLimit =
+            int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_LOG_SHADER_BINDINGS_COUNT"),
+                System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture,
+                out var manifestDraws) && manifestDraws is > 0 and <= 4096
+                ? manifestDraws
+                : 2;
+
+        private static ulong[] ParseHashList(string name)
+        {
+            var raw = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(raw))
+                return [];
+            var hashes = new List<ulong>();
+            foreach (var text in raw.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var span = text.AsSpan();
+                if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    span = span[2..];
+                if (ulong.TryParse(span, System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out var hash))
+                    hashes.Add(hash);
+            }
+
+            return [.. hashes];
+        }
+
+        // Bounded inventory of compute storage images large enough to be a render-sized surface,
+        // so every compute producer of a scene buffer can be named without per-hash filters.
+        private static readonly int ComputeImageTraceLines =
+            int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_COMPUTE_IMAGES"),
+                System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture,
+                out var computeImageLines) && computeImageLines > 0
+                ? computeImageLines
+                : 0;
+        private static int _computeImageTraces;
+        // One line per (program, storage image, address): the same surface is written every frame.
+        private static readonly HashSet<(ulong Hash, ulong Address)> ComputeImageSeen = new();
+
+        private static void TraceComputeImages(PreparedStageBindings prepared)
+        {
+            if (ComputeImageTraceLines == 0 || prepared.Program.Stage != ShaderStageKind.Compute) return;
+            var storage = prepared.Descriptors.Images;
+            if (storage.Length == 0) return;
+            for (var index = 0; index < storage.Length; index++)
+            {
+                var binding = storage[index];
+                if (!binding.IsStorage || binding.CachedImage is null) continue;
+                var request = binding.Request.Description;
+                if (request.Data.Size < 4UL * 1024 * 1024) continue;
+                lock (ComputeImageSeen)
+                {
+                    if (_computeImageTraces >= ComputeImageTraceLines) return;
+                    if (ComputeImageSeen.Count >= 4096) return;
+                    if (!ComputeImageSeen.Add((prepared.Program.Hash, request.Data.Address))) continue;
+                    _computeImageTraces++;
+                }
+
+                Console.Error.WriteLine($"[COMPUTEIMG] hash=0x{prepared.Program.Hash:X16} index={index} " +
+                    $"storage={binding.IsStorage} addr=0x{request.Data.Address:X16} size=0x{request.Data.Size:X} " +
+                    $"format={request.GuestFormat} extent={request.Extent.Width}x{request.Extent.Height}");
+            }
+        }
+
+        private void MaybeLogBindingManifest(PreparedStageBindings prepared)
+        {
+            TraceComputeImages(prepared);
+            if (BindingManifestHashes.Length == 0 ||
+                Array.IndexOf(BindingManifestHashes, prepared.Program.Hash) < 0)
+                return;
+            int sequence;
+            lock (BindingManifestDraws)
+            {
+                BindingManifestDraws.TryGetValue(prepared.Program.Hash, out var draws);
+                if (draws >= BindingManifestDrawLimit) return;
+                BindingManifestDraws[prepared.Program.Hash] = draws + 1;
+                sequence = ++_bindingManifestSequence;
+            }
+
+            var info = prepared.Resources.Info;
+            var images = prepared.Descriptors.Images;
+            for (var index = 0; index < images.Length; index++)
+            {
+                var resource = info.Images[index];
+                var binding = images[index];
+                var description = binding.Request.Description;
+                var nullBinding = binding.Image.Handle == 0;
+                Console.Error.WriteLine(
+                    $"[BINDMAN] seq={sequence} hash=0x{prepared.Program.Hash:X16} stage={prepared.Program.Stage} " +
+                    $"index={index} src={resource.Source} dim={resource.Dimension} storage={binding.IsStorage} " +
+                    $"null={nullBinding} cachedNull={binding.CachedImage is null} " +
+                    $"addr=0x{description.Data.Address:X16} size=0x{description.Data.Size:X} pitch={description.Pitch} " +
+                    $"extent={description.Extent.Width}x{description.Extent.Height} " +
+                    $"guestFormat={(uint)description.GuestFormat} tile={(int)description.TileMode} " +
+                    $"view=0x{binding.View.Handle:X} image=0x{binding.Image.Handle:X} " +
+                    $"slot={binding.ImageIdentifier.Index}:{binding.ImageIdentifier.Generation}");
+            }
+
+            foreach (var pair in info.SampledPairs)
+                Console.Error.WriteLine(
+                    $"[BINDMAN] seq={sequence} hash=0x{prepared.Program.Hash:X16} sample image={pair.Image} sampler={pair.Sampler} pc=0x{pair.FirstUsePc:X}");
         }
 
         private void DestroyStageBindings(PreparedStageBindings stage)

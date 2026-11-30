@@ -93,6 +93,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 StringComparison.Ordinal);
         private static readonly bool _traceTextureBindingsEnabled =
             Environment.GetEnvironmentVariable("SHARPEMU_TRACE_TEXTURE_BINDINGS") is "1" or "volume";
+        // Buffers are bound far more often than textures; keep their trace behind its own switch.
+        private static readonly bool _traceBufferBindingsEnabled =
+            Environment.GetEnvironmentVariable("SHARPEMU_TRACE_BUFFER_BINDINGS") == "1";
         internal static readonly bool _traceVolumeTextureBindingsOnly =
             Environment.GetEnvironmentVariable("SHARPEMU_TRACE_TEXTURE_BINDINGS") == "volume";
         private static readonly uint _traceGuestImageWidth =
@@ -266,6 +269,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal static bool ShouldTraceTextureBindings() =>
             _traceTextureBindingsEnabled;
+
+        internal static bool ShouldTraceBufferBindings() =>
+            _traceBufferBindingsEnabled;
 
         private void RecycleSubmissionUploads(SubmissionUploadResources resources)
         {
