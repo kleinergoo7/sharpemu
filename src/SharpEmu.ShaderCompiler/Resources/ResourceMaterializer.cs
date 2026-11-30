@@ -229,6 +229,49 @@ public static partial class ResourceMaterializer
         return output;
     }
 
+    // Bounded before/after trace of direct image descriptor normalization and validation.
+    private static readonly ulong[] ImageNormalizeTraceHashes = ParseNormalizeTraceHashes();
+    private static readonly Dictionary<ulong, int> ImageNormalizeTraceCounts = new();
+
+    private static ulong[] ParseNormalizeTraceHashes()
+    {
+        var raw = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_IMAGE_NORMALIZE");
+        if (string.IsNullOrWhiteSpace(raw)) return [];
+        var hashes = new List<ulong>();
+        foreach (var text in raw.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var span = text.AsSpan();
+            if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) span = span[2..];
+            if (ulong.TryParse(span, System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture, out var hash)) hashes.Add(hash);
+        }
+
+        return [.. hashes];
+    }
+
+    private static bool TraceImageNormalize(ulong hash)
+    {
+        if (ImageNormalizeTraceHashes.Length == 0 || Array.IndexOf(ImageNormalizeTraceHashes, hash) < 0) return false;
+        lock (ImageNormalizeTraceCounts)
+        {
+            ImageNormalizeTraceCounts.TryGetValue(hash, out var count);
+            if (count >= 2) return false;
+            ImageNormalizeTraceCounts[hash] = count + 1;
+            return true;
+        }
+    }
+
+    private static void TraceDescriptor(string label, ulong hash, int index, bool r128,
+        ReadOnlySpan<uint> before, ReadOnlySpan<uint> after, bool valid)
+    {
+        var type = GuestImageFormat.ImageTypeOf(after);
+        var format = GuestImageFormat.FormatOf(after);
+        Console.Error.WriteLine($"[IMGNORM] {label} hash=0x{hash:X16} image={index} r128={r128} " +
+            $"type={type} format={format} valid={valid} " +
+            $"before=[{string.Join(',', before.ToArray().Select(static word => word.ToString("X8")))}] " +
+            $"after=[{string.Join(',', after.ToArray().Select(static word => word.ToString("X8")))}]");
+    }
+
     // The program's words as a full materialization would read them: written ranges in the table
     // and unusable image descriptors as zeros.
     private static bool EvaluateInto(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output)
@@ -265,9 +308,11 @@ public static partial class ResourceMaterializer
             }
         }
 
+        var trace = TraceImageNormalize(plan.Hash);
         for (var index = 0; index < info.Images.Count; index++)
         {
             var words = output.Source(info.Buffers.Count + index);
+            var before = trace ? words.ToArray() : [];
             if (plan.NormalizeImageDescriptor is { } normalizeImage)
             {
                 var normalized = normalizeImage(words, plan.Stage, plan.Hash, "direct");
@@ -275,7 +320,11 @@ public static partial class ResourceMaterializer
                 normalized.CopyTo(words);
             }
 
-            if (!ValidImageDescriptor(words, info.Images[index].R128))
+            var valid = ValidImageDescriptor(words, info.Images[index].R128);
+            if (trace)
+                TraceDescriptor("fast", plan.Hash, index, info.Images[index].R128,
+                    before, words, valid);
+            if (!valid)
             {
                 words.Clear();
             }
@@ -892,6 +941,7 @@ public static partial class ResourceMaterializer
         }
 
         var cursor = 0;
+        var trace = TraceImageNormalize(plan.Hash);
         snapshot.Buffers = new uint[plan.Info.Buffers.Count][];
         for (var index = 0; index < snapshot.Buffers.Length; index++)
             snapshot.Buffers[index] = values[cursor++].Dwords;
@@ -990,8 +1040,14 @@ public static partial class ResourceMaterializer
             }
             else
             {
-                var descriptor = new DescriptorWords(NormalizeImage(plan, values[cursor++].Dwords, "direct"));
-                if (!ValidImageDescriptor(descriptor.Dwords, image.R128))
+                var raw = values[cursor++].Dwords;
+                var saved = trace ? (uint[])raw.Clone() : [];
+                var normalized = NormalizeImage(plan, raw, "direct");
+                var descriptor = new DescriptorWords(normalized);
+                var valid = ValidImageDescriptor(descriptor.Dwords, image.R128);
+                if (trace)
+                    TraceDescriptor("full", plan.Hash, imageIndex, image.R128, saved, descriptor.Dwords, valid);
+                if (!valid)
                 {
                     descriptor = DescriptorWords.Empty(descriptor.DwordCount);
                 }

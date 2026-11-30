@@ -217,6 +217,91 @@ internal sealed partial class ShaderProgramCache
     // Draws that re-bind unchanged resources reuse the last materialization; every thread that
     // resolves draws keeps its own cache. SHARPEMU_RESOURCE_CACHE=0 materializes every draw, for A/B comparisons.
     private static readonly bool MaterializationCacheEnabled = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_CACHE") != "0";
+    // Bounded, env-gated trace of one shader's materialized descriptor words (a trace count per hash).
+    private static readonly ulong[] ImageMaterializationHashes = ParseImageMaterializationHashes();
+    private static readonly Dictionary<ulong, int> ImageMaterializationCounts = new();
+    // Traces per hash; a steady-state descriptor is far past the first two.
+    private static readonly int ImageMaterializationDrawLimit =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_LOG_IMAGE_MATERIALIZATION_COUNT"),
+            System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var materializationDraws) &&
+            materializationDraws is > 0 and <= 4096
+            ? materializationDraws
+            : 2;
+
+    private static ulong[] ParseImageMaterializationHashes()
+    {
+        var raw = Environment.GetEnvironmentVariable("SHARPEMU_LOG_IMAGE_MATERIALIZATION");
+        if (string.IsNullOrWhiteSpace(raw)) return [];
+        var hashes = new List<ulong>();
+        foreach (var text in raw.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var span = text.AsSpan();
+            if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) span = span[2..];
+            if (ulong.TryParse(span, System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture, out var hash)) hashes.Add(hash);
+        }
+
+        return [.. hashes];
+    }
+
+    private static void TraceImageMaterialization(string label, ShaderSource source, ResourceRuntimeInputs inputs,
+        ResourceSnapshot snapshot, ResourceSpecialization specialization)
+    {
+        if (ImageMaterializationHashes.Length == 0 || Array.IndexOf(ImageMaterializationHashes, source.Hash) < 0) return;
+        lock (ImageMaterializationCounts)
+        {
+            ImageMaterializationCounts.TryGetValue(source.Hash, out var count);
+            if (count >= ImageMaterializationDrawLimit) return;
+            ImageMaterializationCounts[source.Hash] = count + 1;
+        }
+
+        Console.Error.WriteLine($"[IMGMAT] {label} hash=0x{source.Hash:X16} stage={source.Label} " +
+            $"userdata=[{string.Join(',', inputs.UserData.Take(24).Select(static word => word.ToString("X8")))}" +
+            $"{(inputs.UserData.Count > 24 ? ",..." : "")}]");
+        var tableIndex = (int)source.UserDataBase + 2;
+        if (inputs.ReadMemory is { } reader && inputs.UserData.Count >= tableIndex + 2)
+        {
+            var table = inputs.UserData[tableIndex] | ((ulong)(inputs.UserData[tableIndex + 1] & 0xFFFF) << 32);
+            var words = new List<string>();
+            for (ulong offset = 0; offset < 256; offset += 4)
+                words.Add(reader(table + offset, out var word) ? word.ToString("X8") : "--------");
+            Console.Error.WriteLine($"[IMGMAT] {label} hash=0x{source.Hash:X16} table=0x{table:X16} " +
+                $"raw=[{string.Join(',', words)}]");
+            // A descriptor table also names buffer V#s its shader reads, after the image slots of a
+            // shader that has no static buffer binding. Name each plausible one and its first data
+            // dwords so the values the shader consumes are visible without executing the guest.
+            var dumpedViews = 0;
+            for (var offset = 128; offset + 16 <= words.Count * 4 && dumpedViews < 2; offset += 16)
+            {
+                if (!reader(table + (ulong)offset, out var word0) || word0 == 0 ||
+                    !reader(table + (ulong)offset + 4, out var word1) ||
+                    !reader(table + (ulong)offset + 8, out var word2) ||
+                    !reader(table + (ulong)offset + 12, out var word3) ||
+                    (word3 >> 30) != 0 || word2 == 0)
+                    continue;
+                var baseAddress = word0 | ((ulong)(word1 & 0xFFFF) << 32);
+                var stride = (word1 >> 16) & 0x3FFF;
+                var bytes = stride == 0 ? word2 : (ulong)stride * word2;
+                if (bytes == 0 || bytes > 65536)
+                    continue;
+                var limit = Math.Min(bytes, 512UL);
+                var data = new List<string>();
+                for (ulong byteOffset = 0; byteOffset < limit; byteOffset += 4)
+                    data.Add(reader(baseAddress + byteOffset, out var word) ? word.ToString("X8") : "--------");
+                Console.Error.WriteLine($"[IMGMAT] {label} hash=0x{source.Hash:X16} tableV#=0x{baseAddress:X16} " +
+                    $"offset={offset} size={bytes} words=[{word0:X8},{word1:X8},{word2:X8},{word3:X8}] " +
+                    $"data=[{string.Join(',', data)}]");
+                dumpedViews++;
+            }
+        }
+        for (var index = 0; index < snapshot.Images.Length; index++)
+        {
+            var words = snapshot.Images[index];
+            var dimension = index < specialization.Images.Count ? specialization.Images[index].Dimension.ToString() : "?";
+            Console.Error.WriteLine($"[IMGMAT] {label} hash=0x{source.Hash:X16} image={index} dim={dimension} " +
+                $"words=[{string.Join(',', words.Select(static word => word.ToString("X8")))}]");
+        }
+    }
     [ThreadStatic]
     private static ResourceMaterializationCache? _threadMaterializations;
 
@@ -815,11 +900,14 @@ internal sealed partial class ShaderProgramCache
                         throw new ShaderProgramRejectedException(message);
                     throw SubmissionScheduler.Fatal(message);
                 }
+
+                TraceImageMaterialization($"path={outcome}", source, inputs, snapshot, specialization);
             }
         }
         else
         {
             CallDispatchReuses++;
+            TraceImageMaterialization("reused-preparation", source, inputs, snapshot, specialization);
         }
 
         ulong[] callArguments = [];
