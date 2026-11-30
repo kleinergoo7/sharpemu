@@ -41,7 +41,10 @@ public sealed class Gen5ImageTests
         Assert.Equal((uint)expected, imageType.Operands[2]);
         if (opcode == "ImageStore")
             AssertCoordinateVectorWidth(instructions, SpirvOp.ImageWrite, 1, expected == SpirvImageDim.Dim3D ? 3u : 2u);
+        else
+            AssertCoordinateVectorWidth(instructions, SpirvOp.ImageSampleExplicitLod, 3, expected == SpirvImageDim.Dim3D ? 3u : 2u);
     }
+
     private const uint SEndpgm = 0xBF810000;
 
     [Theory]
