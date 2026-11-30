@@ -32,24 +32,30 @@ shutdown is not available when the process stops through `FailFast`.
 
 ## Selected draw snapshots
 
-Set `SHARPEMU_SNAPSHOT_PIXEL_HASH` to a hexadecimal pixel shader hash before launch.
-The Vulkan renderer saves inputs before, and color outputs after, the first two
-matching draws. The default is off. RenderDoc and image-clear tracing are not required.
+Set `SHARPEMU_SNAPSHOT_PIXEL_HASH` to one or more hexadecimal pixel shader hashes,
+separated by commas, before launch. The Vulkan renderer saves inputs before, and color
+outputs after, two matching draws per hash. `SHARPEMU_SNAPSHOT_PIXEL_SKIP` passes that
+many matching draws first, so a steady-state frame can be captured; the count is per
+hash, not per frame. The default is off. RenderDoc and image-clear tracing are not required.
 Files are under `user/logs/image-snapshots/<session>` beside the executable.
 Each tightly packed `.bin` file has a `.json` manifest with format, extent,
 guest address, byte size, and scheduler tick. Input numbers are shader image indices.
 
-The diagnostic supports single-sample, single-layer, single-mip cached images in
-R16 float, R32 float, RGBA16 float, and RGBA32 float formats, up to 128 MiB each.
+The diagnostic supports single-sample cached images in R8G8B8A8, B8G8R8A8,
+B10G11R11, E5B9G9R9, R16 float, R32 float, RGBA16 float, and RGBA32 float formats,
+up to 128 MiB each. It writes mip level zero of every array layer (every cube face) and
+the full depth of a volume; later mips are not dumped, which the manifest's `Levels`
+and `ImageLevels` fields state.
 Unsupported images produce a warning instead of a partial pixel dump. Host movie
 images and images with separate subresource states are not supported.
 Copies use private download buffers and are saved after GPU completion. They do
 not publish data to guest memory. Copies split rendering scopes and affect timing;
 do not use this mode for performance comparisons. Close normally to save pending copies.
 
-`SHARPEMU_SNAPSHOT_COMPUTE_HASH` selects the first two matching Vulkan compute
-dispatches. It saves every bound image before dispatch and storage images after
-dispatch. It uses the same limits and output directory as draw snapshots.
+`SHARPEMU_SNAPSHOT_COMPUTE_HASH` selects two matching Vulkan compute dispatches per
+listed hash; `SHARPEMU_SNAPSHOT_COMPUTE_SKIP` passes that many dispatches first. It
+saves every bound image before dispatch and storage images after dispatch. It uses the
+same limits and output directory as draw snapshots.
 Filenames include `compute`, the dispatch sequence, phase, and shader image index.
 The pixel and compute selectors have separate two-operation limits. Both are off
 by default. Buffer contents and dispatch arguments are not included in image dumps.
