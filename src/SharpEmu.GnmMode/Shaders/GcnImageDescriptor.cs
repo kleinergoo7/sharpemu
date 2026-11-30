@@ -75,6 +75,8 @@ public static class GcnImageDescriptor
         LinearPitches.Clear();
         DepthTargets.Clear();
         ReportedDepthCopies.Clear();
+        ReportedColorCopies.Clear();
+        Volatile.Write(ref _colorCopyReports, 0);
         ReportedBlockVolumes.Clear();
         Volatile.Write(ref _blockVolumeReports, 0);
         InvalidateNormalizations(NormalizationInvalidation.Reset);
@@ -114,6 +116,8 @@ public static class GcnImageDescriptor
         return changed;
     }
 
+    private static readonly ConcurrentDictionary<(ulong Source, ulong Destination, ulong Size, string Reason), byte> ReportedColorCopies = new();
+    private static int _colorCopyReports;
     private static readonly ConcurrentDictionary<(ulong Address, uint Bytes), byte> ReportedBlockVolumes = new();
     private static int _blockVolumeReports;
 
@@ -130,27 +134,65 @@ public static class GcnImageDescriptor
             $"address=0x{address:X} elementBytes={bytes}.");
     }
 
+    private static void ReportColorCopy(ulong source, ulong destination, ulong size, string reason)
+    {
+        if (!GnmDiagnostics.Log || Volatile.Read(ref _colorCopyReports) >= 48)
+            return;
+        if (!ReportedColorCopies.TryAdd((source, destination, size, reason), 0))
+            return;
+        Interlocked.Increment(ref _colorCopyReports);
+        Console.Error.WriteLine($"[GNMMODE][TRACE] Surface copy rejected from=0x{source:X} to=0x{destination:X} " +
+            $"size=0x{size:X} reason={reason}.");
+    }
+
     internal static bool TryResolveColorCopy(ulong source, ulong destination, ulong size,
         out ImageRequest sourceRequest, out ImageRequest destinationRequest)
     {
         sourceRequest = destinationRequest = default;
-        if (!ColorTargets.TryGetValue(source, out var sourceLayout) || sourceLayout.GcnTile != 14 ||
-            sourceLayout.Words.Dimension != 1 || sourceLayout.Words.MaxMip != 0 || sourceLayout.Words.SliceStart != 0 ||
-            sourceLayout.Words.SliceMax != 0 || sourceLayout.Words.SamplesLog2 != 0 ||
-            ImageRequestBuilders.ColorTarget(sourceLayout.Words, 15, 0, false) is not { } resolved ||
-            size != (ulong)sourceLayout.Pitch * sourceLayout.Height * resolved.Request.Description.BytesPerBlock)
+        if (!ColorTargets.TryGetValue(source, out var sourceLayout))
+        {
+            ReportColorCopy(source, destination, size, "source-not-a-color-target");
             return false;
+        }
+        if (sourceLayout.GcnTile != 14)
+        {
+            ReportColorCopy(source, destination, size, $"tile-{sourceLayout.GcnTile}");
+            return false;
+        }
+        if (sourceLayout.Words.Dimension != 1 || sourceLayout.Words.MaxMip != 0 || sourceLayout.Words.SliceStart != 0 ||
+            sourceLayout.Words.SliceMax != 0 || sourceLayout.Words.SamplesLog2 != 0)
+        {
+            ReportColorCopy(source, destination, size, "layout-not-single-2d-level");
+            return false;
+        }
+        if (ImageRequestBuilders.ColorTarget(sourceLayout.Words, 15, 0, false) is not { } resolved)
+        {
+            ReportColorCopy(source, destination, size, "source-target-request-failed");
+            return false;
+        }
+        var expected = (ulong)sourceLayout.Pitch * sourceLayout.Height * resolved.Request.Description.BytesPerBlock;
+        if (size != expected)
+        {
+            ReportColorCopy(source, destination, size, $"size-mismatch-expected-0x{expected:X}");
+            return false;
+        }
 
         var to = sourceLayout with { HostAddress = destination, Words = sourceLayout.Words with { BaseAddress = destination } };
         if (ColorTargets.TryGetValue(destination, out var known))
         {
             if (known.Pitch != sourceLayout.Pitch || known.Height != sourceLayout.Height || known.GcnTile != sourceLayout.GcnTile ||
                 known.HostHeight != sourceLayout.HostHeight || known.Words.Info != sourceLayout.Words.Info)
+            {
+                ReportColorCopy(source, destination, size, "destination-layout-differs");
                 return false;
+            }
             to = known;
         }
         if (ImageRequestBuilders.ColorTarget(to.Words, 15, 0, false) is not { } target)
+        {
+            ReportColorCopy(source, destination, size, "destination-target-request-failed");
             return false;
+        }
         sourceRequest = resolved.Request;
         destinationRequest = target.Request;
         if (ColorTargets.TryAdd(destination, to))
